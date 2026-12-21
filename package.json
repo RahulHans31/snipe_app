@@ -1,6 +1,6 @@
 {
   "name": "snipe-desktop",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "author": "FlashBuy",
   "description": "Desktop control center for Snipe flash checkout workflows.",
@@ -8,8 +8,11 @@
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
+    "app": "set ELECTRON_RUN_AS_NODE=&& electron .",
     "pack": "electron-builder --dir",
-    "dist": "electron-builder"
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win"
   },
   "devDependencies": {
     "electron": "^37.1.0",
@@ -27,6 +30,7 @@
       "upi.html",
       "README.md",
       "engine/**/*",
+      "auth/**/*",
       "icon.ico",
       "icon.png",
       "node_modules/**/*"
@@ -34,7 +38,8 @@
     "icon": "icon.ico",
     "win": {
       "target": "nsis",
-      "icon": "icon.ico"
+      "icon": "icon.ico",
+      "artifactName": "Snipe-Desktop-Setup-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,
@@ -43,9 +48,34 @@
       "createStartMenuShortcut": true,
       "shortcutName": "Snipe Desktop"
     },
-    "artifactName": "Snipe-Desktop-Setup-${version}.${ext}"
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "icon.png",
+      "category": "public.app-category.utilities",
+      "artifactName": "Snipe-Desktop-${version}-${arch}.${ext}"
+    },
+    "dmg": {
+      "title": "Snipe Desktop ${version}",
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    }
   },
   "dependencies": {
-    "imapflow": "^2.0.7"
+    "imapflow": "^2.0.7",
+    "undici": "^6.29.0",
+    "socks": "^2.8.10"
   }
 }

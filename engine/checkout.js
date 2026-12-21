@@ -1,6 +1,6 @@
 import { MSG, DC_POOL } from './schema.js';
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
 const X_UA_DESKTOP = UA + ' FKUA/website/42/website/Desktop';
 
 function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }
@@ -21,10 +21,12 @@ let _ctxCounter = 0;
 // breaks the "same IP hitting same shard N times in one tick" bot signature
 // that Flipkart Shield keys on during flash drops.
 export function createCheckoutContext(account, opts = {}) {
+  const dcNum = Number(opts.startDc);
+  const dc = [1, 2].includes(dcNum) ? dcNum : 2;
   return {
     id: `ctx-${Date.now().toString(36)}-${++_ctxCounter}`,
     jar: account?.cookies ? [...account.cookies] : [],
-    dc: opts.startDc || 2,
+    dc,
     name: account?.name || 'default',
     accountId: account?.id || null,
   };
@@ -79,6 +81,9 @@ const FK_DEFAULT_HEADERS = {
   'Sec-Fetch-Dest': 'empty',
   'Sec-Fetch-Mode': 'cors',
   'Sec-Fetch-Site': 'same-site',
+  'sec-ch-ua': '"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"',
+  'sec-ch-ua-mobile': '?0',
+  'sec-ch-ua-platform': '"Windows"',
   'User-Agent': UA,
   'X-User-Agent': X_UA_DESKTOP,
 };
@@ -92,9 +97,22 @@ async function fkRomeFetch(ctx, path, init = {}, depth = 0) {
   let data = null;
   try { data = await res.json(); } catch {}
 
+  if (res.status === 429 && !path.startsWith('http') && depth === 0) {
+    try {
+      const fbUrl = `https://www.flipkart.com${path}`;
+      const fbRes = await fkFetch(ctx, fbUrl, { ...init, headers });
+      if (fbRes.ok) {
+        let fbData = null;
+        try { fbData = await fbRes.json(); } catch {}
+        return { res: fbRes, data: fbData };
+      }
+    } catch {}
+  }
+
   if (res.status === 406 && data?.ERROR_MESSAGE === 'DC Change' && depth < 3) {
-    const newDC = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
-    if (newDC && newDC !== ctx.dc) {
+    const rawDC = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
+    const newDC = Number(rawDC);
+    if ([1, 2].includes(newDC) && newDC !== ctx.dc) {
       ctx.dc = newDC;
       console.log(`[Snipe/co:${ctx.name}] rome DC →`, ctx.dc);
       return fkRomeFetch(ctx, path, init, depth + 1);
@@ -139,8 +157,9 @@ async function fkPaymentsFetch(ctx, path, init = {}, token = null, depth = 0) {
   try { data = await res.json(); } catch {}
 
   if (res.status === 406 && data?.ERROR_MESSAGE === 'DC Change' && depth < 3) {
-    const newDC = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
-    if (newDC && newDC !== ctx.dc) {
+    const rawDC = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
+    const newDC = Number(rawDC);
+    if ([1, 2].includes(newDC) && newDC !== ctx.dc) {
       ctx.dc = newDC;
       console.log(`[Snipe/co:${ctx.name}] payments DC →`, ctx.dc);
       return fkPaymentsFetch(ctx, path, init, token, depth + 1);
@@ -192,6 +211,53 @@ export async function addAddress(ctx, addressData) {
   if (res.status < 200 || res.status >= 300 || data?.STATUS_CODE >= 400) {
     throw new Error(data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || `Address add failed (HTTP ${res.status})`);
   }
+  // Extract the new contact's ID from the response so callers can track it.
+  const contactId = data?.RESPONSE?.id || data?.RESPONSE?.contactId || data?.RESPONSE?.addressId
+    || data?.id || data?.contactId || null;
+  return { ...data, _contactId: contactId };
+}
+
+// productUrl is optional. When supplied, a buy-now checkout (cartRequest inline,
+// does not persist to the Flipkart cart) is used to reliably get the full
+// billingAddressInfos list. Without it, only accounts with prior checkout history
+// return addresses via the empty-cart fallback.
+export async function listAddresses(ctx, productUrl = null) {
+  // Primary: real product checkout always returns billingAddressInfos.
+  if (productUrl) {
+    try {
+      const lst = await resolveListingId(ctx, productUrl);
+      const { data } = await fkRomeFetch(ctx, '/api/5/checkout?loginFlow=false&view=FLIPKART', {
+        method: 'POST',
+        body: JSON.stringify({
+          cartRequest: { cartContext: { [lst]: { quantity: 1, payWithEMISelected: false } } },
+          checkoutType: 'PHYSICAL',
+        }),
+      });
+      const infos = data?.RESPONSE?.addressData?.billingAddressInfos;
+      if (Array.isArray(infos)) return infos;
+    } catch {}
+  }
+  // Fallback: empty-cart checkout works for accounts with prior checkout history.
+  try {
+    const { data } = await fkRomeFetch(ctx, '/api/5/checkout?loginFlow=false&view=FLIPKART', {
+      method: 'POST',
+      body: JSON.stringify({ cartRequest: { cartContext: {} }, checkoutType: 'PHYSICAL' }),
+    });
+    const infos = data?.RESPONSE?.addressData?.billingAddressInfos;
+    if (Array.isArray(infos) && infos.length > 0) return infos;
+  } catch {}
+  return [];
+}
+
+export async function deleteAddress(ctx, contactId) {
+  const { res, data } = await fkRomeFetch(ctx, `/api/3/user/contact/${contactId}`, {
+    method: 'DELETE',
+    headers: { 'flipkart_secure': 'true' },
+  });
+  if (res.status === 401) throw new Error('Not logged in to Flipkart');
+  if (res.status >= 400) {
+    throw new Error(data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || `Delete address failed (HTTP ${res.status})`);
+  }
   return data;
 }
 
@@ -238,7 +304,24 @@ function generateAffExtParam1() {
   return `ENKR${date}A${time}${rand}`;
 }
 
-async function affiliateWarmup(ctx, productUrl, affid, affExtParam2) {
+// Warmup cache — {accountId → lastWarmedAt(ms)}. A single warm per account
+// per 5 min is enough to persist affiliate cookies; repeat GETs on the hot
+// path burn 500-1000ms of drop window for zero benefit.
+const _warmupCache = new Map();
+const WARMUP_TTL_MS = 5 * 60_000;
+
+async function affiliateWarmup(ctx, productUrl, affid, affExtParam2, { hotDrop = false } = {}) {
+  const cacheKey = ctx.accountId || 'browser';
+  const lastWarmedAt = _warmupCache.get(cacheKey);
+  // On the hot path, always skip if we have any cached warmup for this account.
+  // Off the hot path, respect the TTL.
+  if (lastWarmedAt) {
+    const ageSec = Math.round((Date.now() - lastWarmedAt) / 1000);
+    if (hotDrop || Date.now() - lastWarmedAt < WARMUP_TTL_MS) {
+      console.log(`[Snipe/co:${ctx.name}] warmup skipped — recent (${ageSec}s ago)${hotDrop ? ' · hot drop' : ''}`);
+      return;
+    }
+  }
   let url;
   try {
     const u = new URL(productUrl);
@@ -259,6 +342,7 @@ async function affiliateWarmup(ctx, productUrl, affid, affExtParam2) {
     const res = await fkFetch(ctx, url, { method: 'GET', redirect: 'follow' });
     console.log(`[Snipe/co:${ctx.name}] product warmup: ${res.status} · affid=${affid || 'none'}`);
     warmupOk = true;
+    _warmupCache.set(cacheKey, Date.now());
   } catch (e) {
     console.warn(`[Snipe/co:${ctx.name}] product warmup failed:`, e.message);
   }
@@ -269,6 +353,23 @@ async function affiliateWarmup(ctx, productUrl, affid, affExtParam2) {
   const updated = [...afterCookies.keys()].filter((name) => beforeCookies.has(name) && beforeCookies.get(name) !== afterCookies.get(name));
   const removed = [...beforeCookies.keys()].filter((name) => !afterCookies.has(name));
   console.log(`[Snipe/aff:${ctx.name}] warmup Set-Cookie diff`, { ok: warmupOk, added, updated, removed });
+}
+
+// Extract the currently-selected shipping address ID from a checkout response.
+// Defensive across a few known field-path shapes — Flipkart's response schema
+// varies by account state. Returns null if we can't tell, in which case the
+// caller falls back to the always-switch behavior.
+function extractSelectedAddressId(data) {
+  const rsp = data?.RESPONSE || {};
+  return rsp?.addressData?.selectedContactId
+    || rsp?.addressData?.selectedAddressId
+    || rsp?.selectedShippingAddress?.id
+    || rsp?.selectedShippingAddress?.contactId
+    || rsp?.orderSummary?.checkoutSummary?.deliveryAddress?.id
+    || rsp?.orderSummary?.checkoutSummary?.deliveryAddress?.contactId
+    || rsp?.orderSummary?.requestedStores?.[0]?.deliveryAddress?.id
+    || rsp?.orderSummary?.requestedStores?.[0]?.deliveryAddress?.contactId
+    || null;
 }
 
 async function removeGST(ctx, businessDetails) {
@@ -300,53 +401,109 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
 
   const MAX_ATTEMPTS = 5;
   const RETRY_BACKOFF_MS = [500, 1500, 4500, 8000];
+  // Stock flips are transient; the first two "not serviceable" retries should
+  // fire fast (150ms) to catch a flip within a single-second drop window.
+  // After that fall back to the normal backoff.
+  const FAST_RETRY_MS = 150;
+  const FAST_RETRY_LIMIT = 2;
   const MAX_NOT_SERVICEABLE = 5;
   let lastReason = 'unknown';
   let notServiceableCount = 0;
 
-  const retryDelay = async (attempt) => {
+  const retryDelay = async (attempt, { fast = false } = {}) => {
     if (attempt >= MAX_ATTEMPTS) return;
-    const baseMs = RETRY_BACKOFF_MS[attempt - 1] || RETRY_BACKOFF_MS.at(-1);
+    const baseMs = fast
+      ? FAST_RETRY_MS
+      : RETRY_BACKOFF_MS[attempt - 1] || RETRY_BACKOFF_MS.at(-1);
     const backoffMs = Math.round(baseMs * (0.8 + Math.random() * 0.4));
-    console.log(`[Snipe/co:${ctx.name}] retry ${attempt + 1}/${MAX_ATTEMPTS} in ${backoffMs}ms`);
+    console.log(`[Snipe/co:${ctx.name}] retry ${attempt + 1}/${MAX_ATTEMPTS} in ${backoffMs}ms${fast ? ' · fast' : ''}`);
     await delay(backoffMs);
   };
 
+  let networkErrCount = 0;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const { data } = await fkRomeFetch(ctx, '/api/5/checkout?loginFlow=false&view=FLIPKART', {
-      method: 'POST', body,
-    });
+    let res, data;
+    try {
+      ({ res, data } = await fkRomeFetch(ctx, '/api/5/checkout?loginFlow=false&view=FLIPKART', {
+        method: 'POST', body,
+      }));
+    } catch (fetchErr) {
+      networkErrCount++;
+      const retryable = fetchErr.name === 'AbortError'
+        || /fetch failed|network|ECONNRESET|ENOTFOUND|ETIMEDOUT/i.test(fetchErr.message);
+      lastReason = `network: ${fetchErr.message}`;
+      console.warn(`[Snipe/co:${ctx.name}] initiateCheckout network err (${networkErrCount}): ${fetchErr.message}`);
+      if (!retryable || networkErrCount >= 3 || attempt >= MAX_ATTEMPTS) throw fetchErr;
+      logToPopup(`[${ctx.name}] Network error · retrying checkout (${networkErrCount}/3)`, 'warn');
+      await retryDelay(attempt);
+      continue;
+    }
 
-    if (data?.STATUS_CODE === 401) throw new Error('Not logged in to Flipkart');
-    if (data?.STATUS_CODE === 400 && data?.RESPONSE?.errorCode === 'CHECKOUT_SHIELD_RESTRICTED_ITEM') {
+    const statusCode = data?.STATUS_CODE ?? res?.status;
+    if (statusCode === 401) {
+      const errMsg = (data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || '').toLowerCase();
+      if (errMsg.includes('digital') || errMsg.includes('membership') || errMsg.includes('restricted')) {
+        throw new Error(`Item checkout restricted (${data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage})`);
+      }
+      throw new Error('Not logged in to Flipkart');
+    }
+    if (statusCode === 400 && data?.RESPONSE?.errorCode === 'CHECKOUT_SHIELD_RESTRICTED_ITEM') {
       throw new Error(`Restricted item: ${data.RESPONSE.errorMessage}`);
     }
     const responseText = JSON.stringify(data || '').toLowerCase();
     if (responseText.includes('item not available for purchase') || responseText.includes('not available for purchase')) {
+      // On flash drops stock occasionally vanishes at checkout but returns within
+      // a few hundred ms as wave-2 seller slots open. Retry twice before giving up.
+      notServiceableCount++;
+      if (notServiceableCount <= 2 && attempt < MAX_ATTEMPTS) {
+        lastReason = `not available · retry ${notServiceableCount}/2`;
+        console.warn(`[Snipe/co:${ctx.name}] item not available · retry ${notServiceableCount}/2 in 300ms`);
+        logToPopup(`[${ctx.name}] Item not available · retry ${notServiceableCount}/2`, 'warn');
+        await delay(300);
+        continue;
+      }
       throw new Error(`Item not available for purchase: ${data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || 'Flipkart rejected the item'}`);
     }
-    if (data?.STATUS_CODE === 429) {
+    if (statusCode === 403) {
+      lastReason = 'access denied / forbidden (403)';
+      console.warn(`[Snipe/co:${ctx.name}] initiateCheckout attempt ${attempt}: 403 Access Denied on DC=${ctx.dc}`);
+      const nextDc = ctx.dc === 2 ? 1 : 2;
+      ctx.dc = nextDc;
+      logToPopup(`[${ctx.name}] 403 Access Denied · switched to DC ${ctx.dc}`, 'warn');
+      await delay(250);
+      continue;
+    }
+    if (statusCode === 429) {
       lastReason = 'rate limited (429)';
       console.warn(`[Snipe/co:${ctx.name}] initiateCheckout attempt ${attempt}: ${lastReason}`);
       await retryDelay(attempt);
       continue;
     }
-    if (data?.STATUS_CODE !== 200) {
-      lastReason = data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || `STATUS ${data?.STATUS_CODE}`;
-      const bodySnippet = JSON.stringify(data).slice(0, 400);
+    // 529 = Flipkart "site overloaded" during flash drops. All DCs are hammered
+    // equally, so DC-hopping doesn't help. Use a short fixed delay to stay in
+    // the stock window instead of the normal exponential backoff.
+    if (statusCode === 529) {
+      lastReason = 'server overloaded (529)';
+      console.warn(`[Snipe/co:${ctx.name}] initiateCheckout attempt ${attempt}: ${lastReason}`);
+      logToPopup(`[${ctx.name}] Flipkart overloaded (529) · retry ${attempt}/${MAX_ATTEMPTS}`, 'warn');
+      await delay(150 + Math.floor(Math.random() * 100));
+      continue;
+    }
+    if (statusCode !== 200) {
+      lastReason = data?.ERROR_MESSAGE || data?.RESPONSE?.errorMessage || (statusCode ? `HTTP ${statusCode}` : 'no-status');
+      const bodySnippet = JSON.stringify(data || '').slice(0, 400);
       console.warn(`[Snipe/co:${ctx.name}] initiateCheckout attempt ${attempt} on DC=${ctx.dc}: ${lastReason} · body=${bodySnippet}`);
       // 5xx or opaque failure → hop DC before next retry. Flipkart shards
       // checkout capacity and Shield state per DC, so a 500 on DC=2 may
       // succeed on DC=1 immediately. Cheap enough to always try.
-      if (data?.STATUS_CODE >= 500 || data?.STATUS_CODE == null) {
-        const idx = DC_POOL.indexOf(ctx.dc);
-        const nextDc = DC_POOL[(idx + 1) % DC_POOL.length];
+      if (statusCode >= 500 || statusCode == null) {
+        const nextDc = ctx.dc === 2 ? 1 : 2;
         if (nextDc !== ctx.dc) {
-          console.log(`[Snipe/co:${ctx.name}] hopping DC ${ctx.dc} → ${nextDc} after ${data?.STATUS_CODE || 'no-status'}`);
+          console.log(`[Snipe/co:${ctx.name}] hopping DC ${ctx.dc} → ${nextDc} after ${statusCode || 'no-status'}`);
           ctx.dc = nextDc;
         }
-        if (data?.STATUS_CODE >= 500) {
-          logToPopup(`[${ctx.name}] Checkout server error ${data.STATUS_CODE} · retrying on DC ${ctx.dc}`, 'warn');
+        if (statusCode >= 500) {
+          logToPopup(`[${ctx.name}] Checkout server error ${statusCode} · retrying on DC ${ctx.dc}`, 'warn');
         }
       }
       await retryDelay(attempt);
@@ -357,7 +514,16 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
       const store = data?.RESPONSE?.orderSummary?.requestedStores?.[0];
       const item = store?.buyableStateItems?.[0];
       if (!item) {
-        throw new Error('Item not available for purchase: no buyable items in orderSummary');
+        const nonBuyable = store?.nonBuyableStateItems?.[0];
+        const msg = nonBuyable?.itemPromiseInfo?.serviceabilityText || nonBuyable?.listingStatus || 'no buyable items in orderSummary';
+        notServiceableCount++;
+        lastReason = `item unavailable · ${msg}`;
+        console.warn(`[Snipe/co:${ctx.name}] no buyable item (attempt ${attempt}/${MAX_ATTEMPTS}): ${msg}`);
+        if (attempt >= MAX_ATTEMPTS || notServiceableCount >= MAX_NOT_SERVICEABLE) {
+          throw new Error(`Item not available for purchase: ${msg}`);
+        }
+        await retryDelay(attempt, { fast: true });
+        continue;
       }
       const serviceable = item?.itemPromiseInfo?.serviceable;
       if (!serviceable) {
@@ -368,13 +534,16 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
         if (notServiceableCount >= MAX_NOT_SERVICEABLE) {
           throw new Error(`checkout says not serviceable to your pincode — ${svcText}`);
         }
-        await retryDelay(attempt);
+        // First 2 not-serviceable retries fire fast to catch a stock flip
+        // that lands within the drop window; after that back off normally.
+        await retryDelay(attempt, { fast: notServiceableCount <= FAST_RETRY_LIMIT });
         continue;
       }
 
       const cartRefID = item.cartItemRefId;
       const grandTotal = data.RESPONSE.orderSummary.checkoutSummary.grandTotal;
       const gstInfo = data.RESPONSE.orderSummary.checkoutSummary.gstInfo;
+      const selectedAddressId = extractSelectedAddressId(data);
 
       if (!cfg.GST_apply && gstInfo?.applicable && gstInfo?.businessDetails) {
         try { await removeGST(ctx, gstInfo.businessDetails); }
@@ -384,7 +553,7 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
         try { await applySupercoins(ctx, cartRefID); }
         catch (e) { console.warn(`[Snipe/co:${ctx.name}] applySupercoins failed`, e); }
       }
-      return { cartRefID, grandTotal };
+      return { cartRefID, grandTotal, selectedAddressId };
     } catch (e) {
       if (/not serviceable to your pincode|Restricted|logged in|Item not available/.test(e.message)) throw e;
       lastReason = 'parse error: ' + e.message;
@@ -397,11 +566,22 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
 
 async function getPaymentToken(ctx) {
   for (let attempt = 0; attempt < 6; attempt++) {
-    const { data } = await fkRomeFetch(ctx, '/api/3/checkout/paymentToken', { method: 'GET' });
+    let data;
+    try {
+      ({ data } = await fkRomeFetch(ctx, '/api/3/checkout/paymentToken', { method: 'GET' }));
+    } catch (err) {
+      // Network error between initiateCheckout and payment token — item is already
+      // reserved. Retry rather than abort so the reservation isn't wasted.
+      console.warn(`[Snipe/co:${ctx.name}] getPaymentToken network error attempt ${attempt + 1}: ${err.message}`);
+      if (attempt >= 5) throw new Error(`getPaymentToken exhausted retries (last: ${err.message})`);
+      await delay(300 * (attempt + 1));
+      continue;
+    }
     const gpt = data?.RESPONSE?.getPaymentToken;
-    const token = gpt?.token;
+    const token = gpt?.token || data?.RESPONSE?.token || data?.token;
     if (token) return token;
-    const alertMsg = gpt?.alertMessage?.message;
+    console.log(`[Snipe/co:${ctx.name}] getPaymentToken response (attempt ${attempt + 1}):`, JSON.stringify(data));
+    const alertMsg = gpt?.alertMessage?.message || data?.RESPONSE?.errorMessage || data?.ERROR_MESSAGE;
     if (alertMsg) {
       console.log(`[Snipe/co:${ctx.name}] payment token alert:`, alertMsg);
       logToPopup(`[${ctx.name}] Payment token alert: ${alertMsg}`, 'warn');
@@ -862,38 +1042,56 @@ export async function runCheckout(target, config, account = null, opts = {}) {
     const pincode = config.pincode || '';
     const qty = Math.max(1, config.qty || 1);
 
-    // Prefer the lid captured at poll time (target.pollLid): it is the exact
-    // listing the serviceability response reported available, so we buy that
-    // seller instead of whatever the page ranker picks a moment later.
-    // Falls back to resolveListingId for manual/one-shot flows that skip poll.
-    let lst = target.listingId || target.pollLid;
-    if (lst) {
-      console.log(`[Snipe/co:${ctx.name}] LID from poll:`, lst);
-    } else {
-      lst = await resolveListingId(ctx, target.url);
-      console.log(`[Snipe/co:${ctx.name}] LID resolved:`, lst);
+    // Use the LID captured at poll time (target.pollLid) — the exact listing
+    // the serviceability response said was available. Falls back to the ?lid=
+    // param from the product URL if manually configured.
+    // resolveListingId (/api/4/page/fetch) is intentionally NOT called here:
+    // on a 40-account fanout it fires 40 concurrent fetches and causes
+    // ECONNRESET ‘fetch failed’ errors in every lane before checkout even starts.
+    const lst = target.pollLid || target.listingId;
+    if (!lst) {
+      throw new Error(
+        'No listing ID available. Use a Flipkart URL containing ?lid= or let the tracker detect availability first (poll captures the LID automatically).'
+      );
     }
+    console.log(`[Snipe/co:${ctx.name}] LID:`, lst);
 
-    await affiliateWarmup(ctx, target.url, config.affid, config.affExtParam2);
+    await affiliateWarmup(ctx, target.url, config.affid, config.affExtParam2, { hotDrop: !!opts.hotDrop });
 
     // /api/5/checkout accepts cartContext inline and mints its own
     // cartItemRefId — no /api/5/cart round trip needed. Verified end-to-end
     // 2026-08-25 (see research/probe_buynow.js).
-    let { cartRefID, grandTotal } = await initiateCheckout(ctx, lst, qty, {
+    let { cartRefID, grandTotal, selectedAddressId } = await initiateCheckout(ctx, lst, qty, {
       GST_apply: !!config.GST_apply,
       supercoins_apply: !!config.supercoins_apply,
     });
-    if (config.addressId) {
+    // Only trigger the switch + re-initiate round-trip if the currently-selected
+    // shipping address differs from the configured one. When the account's
+    // default already matches (common case), we save ~500ms on the hot path.
+    // If we couldn't determine the selected address (extractor returned null),
+    // fall back to the safe always-switch behavior.
+    if (config.addressId && selectedAddressId !== config.addressId) {
+      const skipReason = selectedAddressId === null ? 'unknown current' : `current=${selectedAddressId}`;
+      console.log(`[Snipe/co:${ctx.name}] switching shipping address · ${skipReason} → ${config.addressId}`);
       await switchCheckoutAddress(ctx, cartRefID, config.addressId, config.addressPincode || pincode);
       // Flipkart rotates cartItemRefId and recalculates serviceability after a
       // shipping-address change. Re-initiate before minting the payment token.
-      ({ cartRefID, grandTotal } = await initiateCheckout(ctx, lst, qty, {
+      ({ cartRefID, grandTotal, selectedAddressId } = await initiateCheckout(ctx, lst, qty, {
         GST_apply: !!config.GST_apply,
         supercoins_apply: !!config.supercoins_apply,
       }));
-      console.log(`[Snipe/co:${ctx.name}] checkout address selected · ${config.addressId}`);
+    } else if (config.addressId) {
+      console.log(`[Snipe/co:${ctx.name}] address switch skipped · already ${config.addressId}`);
     }
     console.log(`[Snipe/co:${ctx.name}] checkout initiated · ₹${grandTotal} · cartRef=${cartRefID}`);
+
+    // Price guard: abort before payment if the checkout total exceeds the
+    // target's specific maxPrice (or global maxPrice fallback). The cart session
+    // expires on its own — no order placed.
+    const maxPrice = Number(target.maxPrice) || Number(config.maxPrice) || 0;
+    if (maxPrice > 0 && grandTotal > maxPrice) {
+      throw new Error(`Price guard: ₹${grandTotal} exceeds max ₹${maxPrice} · aborting checkout`);
+    }
 
     const token = await getPaymentToken(ctx);
     console.log(`[Snipe/co:${ctx.name}] payment token acquired`);

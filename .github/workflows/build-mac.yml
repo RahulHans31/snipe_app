@@ -1,0 +1,119 @@
+name: Build Snipe Desktop (macOS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-mac.yml"
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "Which edition(s) to build"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - authenticated
+          - noauth
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Ensure icon.png is >= 512x512 for macOS DMG
+        run: |
+          sips -z 512 512 icon.png
+          sips -g pixelWidth -g pixelHeight icon.png
+
+      - name: Build Authenticated macOS (.dmg + .zip for arm64 & x64)
+        if: ${{ github.event_name == 'push' || inputs.variant == 'both' || inputs.variant == 'authenticated' }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          npx electron-builder --mac --arm64 --x64 --publish never
+          ls -lh dist/*.dmg dist/*.zip
+
+      - name: Build No-Auth macOS (.dmg + .zip for arm64 & x64)
+        if: ${{ github.event_name == 'push' || inputs.variant == 'both' || inputs.variant == 'noauth' }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          cp auth/licenseManager.js /tmp/licenseManager.orig.js
+          cp renderer.js /tmp/renderer.orig.js
+
+          cat <<'EOF' > auth/licenseManager.js
+          'use strict';
+          const UNLOCKED_USER = Object.freeze({
+            id: 0,
+            email: 'unlocked@local',
+            role: 'admin',
+            status: 'active',
+            expires_at: '2099-12-31 23:59:59',
+            hwid: 'UNLOCKED'
+          });
+          class LicenseManager {
+            constructor() { this._isLicensed = true; this._user = { ...UNLOCKED_USER }; this._token = 'UNLOCKED'; }
+            get isLicensed() { return true; }
+            get user() { return this._user; }
+            get hwid() { return 'UNLOCKED'; }
+            async init() { this._isLicensed = true; this._user = { ...UNLOCKED_USER }; return { ok: true, user: this._user }; }
+            async login() { this._isLicensed = true; this._user = { ...UNLOCKED_USER }; return { ok: true, user: this._user }; }
+            async register() { return { ok: true, message: 'Unlocked build.', email: this._user.email }; }
+            async logout() { return { ok: true }; }
+            getStatus() { return { isLicensed: true, user: this._user, hwid: 'UNLOCKED' }; }
+          }
+          module.exports = new LicenseManager();
+          EOF
+
+          node -e "
+            const fs = require('fs');
+            const src = fs.readFileSync('renderer.js', 'utf8');
+            const target = 'function updateUserBadge(user) {';
+            if (!src.includes(target)) process.exit(1);
+            fs.writeFileSync('renderer.js', src.replace(target, \"function updateUserBadge(user) { if (\$('user-badge')) \$('user-badge').style.display = 'none'; return;\"));
+          "
+          node --check auth/licenseManager.js
+          node --check renderer.js
+
+          npx electron-builder --mac --arm64 --x64 --publish never \
+            --config.directories.output=dist-noauth \
+            --config.mac.artifactName="Snipe-Desktop-\${version}-NoAuth-\${arch}.\${ext}"
+
+          cp /tmp/licenseManager.orig.js auth/licenseManager.js
+          cp /tmp/renderer.orig.js renderer.js
+          ls -lh dist-noauth/*.dmg dist-noauth/*.zip
+
+      - name: Upload macOS Authenticated Artifacts
+        if: ${{ github.event_name == 'push' || inputs.variant == 'both' || inputs.variant == 'authenticated' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snipe-Desktop-macOS-Authenticated
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          retention-days: 30
+
+      - name: Upload macOS No-Auth Artifacts
+        if: ${{ github.event_name == 'push' || inputs.variant == 'both' || inputs.variant == 'noauth' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Snipe-Desktop-macOS-NoAuth
+          path: |
+            dist-noauth/*.dmg
+            dist-noauth/*.zip
+          retention-days: 30

@@ -1,3 +1,16 @@
 node_modules/
 dist/
+dist-noauth/
+data/
+app/
+__pycache__/
+.claude/
 *.log
+*.bak
+*.exe
+*.csv
+*.xlsx
+snipe_admin_panel.html
+snipe_landing_page.html
+apply_excel_changes.py
+export_snipe_excel.py

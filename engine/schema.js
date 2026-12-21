@@ -68,7 +68,9 @@ export const MSG = {
   OFFSCREEN_AUTH_PROBE: 'OFFSCREEN_AUTH_PROBE',
 };
 
-export const DC_POOL = [2, 1, 3, 4, 5];
+// Rome and Payments shards only route reliably on DCs 1 and 2.
+// Probing DCs 3/4 causes Akamai 403 Access Denied walls and timeouts.
+export const DC_POOL = [2, 1];
 
 // Payment modes the extension can drive end-to-end.
 // off = drop user at Flipkart payment page and let them pick.

@@ -2,6 +2,7 @@ const { app, BrowserWindow, ipcMain, session, shell, dialog, safeStorage, Menu, 
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const licenseManager = require('./auth/licenseManager');
 
 // Keep Chromium's cache, cookies, service-worker DB, and app state in one
 // dedicated profile. A separate cache path avoids collisions with stale
@@ -48,6 +49,93 @@ let DC_POOL;
 let trackingActive = false;
 let trackingRunId = 0;
 let serviceabilityDC = 2;
+// Local DC pool for the tracker — mirrors engine/schema.js. Duplicated here
+// because the checkout engine (and DC_POOL) loads lazily, but the tracker
+// needs this on first poll before any checkout has fired.
+// We only follow server-directed 406 "DC Change" hints now; proactive rotation
+// on 529 was proven harmful (hopping to DC 3/4 trips Akamai cross-DC 403 wall).
+const SERVICEABILITY_DC_POOL = [2, 1];
+function rotateServiceabilityDC() {
+  const idx = SERVICEABILITY_DC_POOL.indexOf(serviceabilityDC);
+  const next = SERVICEABILITY_DC_POOL[(idx + 1) % SERVICEABILITY_DC_POOL.length];
+  if (next !== serviceabilityDC) {
+    console.warn(`[Snipe/poll] rotating serviceability DC: ${serviceabilityDC} → ${next}`);
+    serviceabilityDC = next;
+  }
+  return serviceabilityDC;
+}
+
+// Escalating backoff ladder for 529/503 ("site overloaded"). Measured on the
+// tracker: WAF counter decays within ~5s of silence; continued requests during
+// the block extend recovery. Ladder resets on first 200 response.
+const OVERLOAD_BACKOFF_MS = [5000, 10000, 15000, 30000];
+let overloadStreak = 0;
+let overloadBackoffUntil = 0;
+// When the streak stays at max for OVERLOAD_AUTO_WARM_AFTER_MS the tracking loop
+// automatically re-warms the Flipkart session to break a stale-cookie / IP-block
+// cycle without requiring the user to stop and restart the tracker.
+let overloadAutoWarmScheduledAt = 0;
+const OVERLOAD_AUTO_WARM_AFTER_MS = 4 * 60_000; // 4 min at max streak → auto-rearm
+
+function overloadRemainingMs() {
+  return Math.max(0, overloadBackoffUntil - Date.now());
+}
+
+function parseRetryAfterMs(headerValue, floorMs) {
+  if (!headerValue) return floorMs;
+  const n = parseInt(String(headerValue).trim(), 10);
+  if (Number.isFinite(n) && n > 0) return Math.max(floorMs, n * 1000);
+  return floorMs;
+}
+
+function triggerOverloadBackoff(reason, retryAfter) {
+  overloadStreak = Math.min(overloadStreak + 1, OVERLOAD_BACKOFF_MS.length);
+  const ladderMs = OVERLOAD_BACKOFF_MS[overloadStreak - 1];
+  const waitMs = parseRetryAfterMs(retryAfter, ladderMs);
+  overloadBackoffUntil = Date.now() + waitMs;
+  // First time we hit max streak: schedule an auto-rearm so a permanent 529
+  // block (stale at-cookie / temporary IP flag) self-heals without user action.
+  if (overloadStreak >= OVERLOAD_BACKOFF_MS.length && overloadAutoWarmScheduledAt === 0) {
+    overloadAutoWarmScheduledAt = Date.now() + OVERLOAD_AUTO_WARM_AFTER_MS;
+    console.warn(`[Snipe/poll] max overload streak reached; auto-rearm scheduled in ${OVERLOAD_AUTO_WARM_AFTER_MS / 1000}s`);
+  }
+  console.warn(`[Snipe/poll] overload backoff (${reason}, streak=${overloadStreak}); pausing ${waitMs}ms`);
+}
+
+function resetOverloadStreak() {
+  overloadStreak = 0;
+  overloadBackoffUntil = 0;
+  overloadAutoWarmScheduledAt = 0;
+}
+// Burst-mode polling: while `burstUntil > now`, the tracker polls at
+// BURST_POLL_MS instead of settings.pollInterval, letting us catch a stock
+// flip that lands mid-drop-window instead of missing it by up to 3 seconds.
+// Bounded to BURST_MAX_MS to keep a hung UI from leaving Flipkart under
+// permanent 500ms fire from this client.
+let burstUntil = 0;
+const BURST_POLL_MS = 500;
+const BURST_MAX_MS = 10 * 60_000;
+// Auto-burst triggers when the tracker sees a hit. Shorter than the manual
+// 10-min window because a hit means a drop is actively landing — 5 min covers
+// restocks and sibling-target flips without keeping Flipkart under 500ms fire
+// long after the drop settled. `extend` mode never shortens an existing manual
+// burst; it only lengthens if the auto-burst window would run past the current
+// deadline.
+const AUTO_BURST_MS = 5 * 60_000;
+function engageBurst(durationMs, reason = 'manual', { extendOnly = false } = {}) {
+  if (!durationMs || durationMs <= 0) {
+    burstUntil = 0;
+    mainWindow?.webContents.send('snipe:metrics', { burstMsLeft: 0 });
+    return burstUntil;
+  }
+  const clamped = Math.min(BURST_MAX_MS, Math.max(30_000, Number(durationMs)));
+  const proposed = Date.now() + clamped;
+  if (extendOnly && proposed <= burstUntil) return burstUntil;
+  burstUntil = proposed;
+  emit({ kind: 'action', text: `Burst-mode polling engaged · ${Math.round(clamped / 1000)}s · every ${BURST_POLL_MS}ms · ${reason}` });
+  mainWindow?.webContents.send('snipe:metrics', { burstMsLeft: burstUntil - Date.now() });
+  return burstUntil;
+}
 const checkoutInFlight = new Set();
 const paymentReadyProducts = new Set();
 // Login flow state — one struct, one auto-timeout. When the timeout fires or
@@ -59,7 +147,7 @@ const stateFile = () => path.join(app.getPath('userData'), 'snipe-state.json');
 
 const defaults = {
   targets: [],
-  settings: { pincode: '', paymentMode: 'off', quantity: 1, pollInterval: 3, parallelism: 2, bank: '', vpa: '', addressId: '', addressPincode: '', conditionalBuy: false, supercoins: false, gst: false, telegramToken: '', telegramChatId: '', notifyPlaced: true, notifyFailed: true, sound: false, imapHost: 'imap.hostinger.com', imapPort: 993, imapUser: '', imapPassword: '' },
+  settings: { pincode: '', paymentMode: 'off', quantity: 1, pollInterval: 3, parallelism: 2, bank: '', vpa: '', addressId: '', addressPincode: '', conditionalBuy: false, supercoins: false, gst: false, telegramToken: '', telegramChatId: '', notifyPlaced: true, notifyFailed: true, sound: false, imapHost: 'imap.hostinger.com', imapPort: 993, imapUser: '', imapPassword: '', flipkartProxy: '' },
   accounts: [],
   cards: [],
   selectedCardId: null,
@@ -297,6 +385,137 @@ function mergeSetCookies(context, setCookies, responseUrl) {
 
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+// ==========================================
+// PROXY & CLOUDFLARE WARP SOCKS5 DISPATCHER
+// ==========================================
+function getOrCreateProxyAgent(proxyUrl) {
+  if (!proxyUrl) return null;
+  const trimmed = proxyUrl.trim();
+  if (trimmed.startsWith('socks5://') || trimmed.startsWith('socks5h://') || trimmed.startsWith('socks://')) {
+    const { Agent } = require('undici');
+    const { SocksClient } = require('socks');
+    const tls = require('tls');
+    const parsed = new URL(trimmed);
+    const proxyHost = parsed.hostname;
+    const proxyPort = Number(parsed.port) || 1080;
+    const auth = parsed.username ? { userId: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password || '') } : {};
+
+    return new Agent({
+      connect: (opts, callback) => {
+        const port = Number(opts.port) || (opts.protocol === 'http:' ? 80 : 443);
+        SocksClient.createConnection({
+          proxy: { host: proxyHost, port: proxyPort, type: 5, ...auth },
+          command: 'connect',
+          destination: { host: opts.hostname || opts.host, port }
+        }, (err, info) => {
+          if (err) return callback(err);
+          if (opts.protocol === 'https:') {
+            const socket = tls.connect({
+              socket: info.socket,
+              servername: opts.servername || opts.hostname || opts.host
+            });
+            socket.once('secureConnect', () => callback(null, socket));
+            socket.once('error', callback);
+          } else {
+            callback(null, info.socket);
+          }
+        });
+      }
+    });
+  } else {
+    const { ProxyAgent } = require('undici');
+    return new ProxyAgent(trimmed);
+  }
+}
+
+function rotateWarpService() {
+  const { execSync } = require('child_process');
+  try {
+    console.log('[WARP] Rotating Cloudflare WARP proxy...');
+    let rotated = false;
+    try {
+      execSync('warp-cli disconnect', { stdio: 'ignore' });
+      execSync('warp-cli connect', { stdio: 'ignore' });
+      rotated = true;
+    } catch (cliErr) {
+      console.warn('[WARP] warp-cli failed, trying service restart:', cliErr.message);
+      try {
+        execSync('net stop CloudflareWARP', { stdio: 'ignore' });
+        execSync('net start CloudflareWARP', { stdio: 'ignore' });
+        rotated = true;
+      } catch {}
+    }
+    return { ok: true, rotated };
+  } catch (err) {
+    console.error('[WARP] Rotation failed:', err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+// Proxy-aware fetch for checkout/payment calls (FK_FETCH bridge path).
+let _proxyUrl = '';
+let _proxyAgent = null;
+async function flipkartFetch(url, init = {}) {
+  const proxy = (readState()?.settings?.flipkartProxy || '').trim();
+  if (!proxy) return fetch(url, init);
+  try {
+    const { fetch: proxiedFetch } = require('undici');
+    if (_proxyUrl !== proxy || !_proxyAgent) {
+      _proxyAgent = getOrCreateProxyAgent(proxy);
+      _proxyUrl = proxy;
+    }
+    return proxiedFetch(url, { ...init, dispatcher: _proxyAgent });
+  } catch (e) {
+    console.warn('[Snipe/proxy] dispatcher error, falling back to direct:', e.message);
+    return fetch(url, init);
+  }
+}
+
+// Separate proxy agent for serviceability POLLING only.
+let _pollProxyUrl = '';
+let _pollProxyAgent = null;
+async function flipkartPollFetch(url, init = {}) {
+  const proxy = (readState()?.settings?.pollProxy || '').trim();
+  if (!proxy) return fetch(url, init);
+  try {
+    const { fetch: proxiedFetch } = require('undici');
+    if (_pollProxyUrl !== proxy || !_pollProxyAgent) {
+      _pollProxyAgent = getOrCreateProxyAgent(proxy);
+      _pollProxyUrl = proxy;
+    }
+    return proxiedFetch(url, { ...init, dispatcher: _pollProxyAgent });
+  } catch (e) {
+    console.warn('[Snipe/poll-proxy] dispatcher error, falling back to direct:', e.message);
+    return fetch(url, init);
+  }
+}
+
+// Warm the Flipkart session by hitting the homepage so the rome API gets the
+// K-ACTION/SN/T cookies it needs. Mirrors the Python tracker's _get_session().
+// Warmup goes through the proxy when one is configured — if the proxy IP is
+// flagged the warmup will also 403, which surfaces cleanly in the caller.
+// Uses a desktop UA (same as Python's _WARM_UA) to match a real browser.
+const WARM_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+// Flipkart's own custom UA for desktop web clients. Mixed msite/Mobile vs
+// website/Desktop between warmup and poll is a bot signal — keep them aligned.
+const FK_DESKTOP_UA = WARM_UA + ' FKUA/website/42/website/Desktop';
+async function warmFlipkartSession() {
+  try {
+    const fetchFn = (readState()?.settings?.pollProxy || '').trim() ? flipkartPollFetch : flipkartFetch;
+    const response = await fetchFn('https://www.flipkart.com', {
+      method: 'GET',
+      headers: { 'User-Agent': WARM_UA },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000),
+    });
+    await persistLoginResponseCookies(response);
+    const names = (await browserCookies()).map((c) => c.name);
+    console.log(`[Snipe/warmup] Flipkart session warmed (HTTP ${response.status}) · cookies: ${names.join(', ')}`);
+  } catch (e) {
+    console.warn('[Snipe/warmup] Flipkart session warmup failed:', e.message);
+  }
+}
+
 // Ring buffer of last N poll RTTs (ms) — powers the header sparkline. Not
 // persisted; ephemeral to the running session.
 const POLL_RTT_MAX = 60;
@@ -307,31 +526,102 @@ function recordPollRtt(ms) {
   mainWindow?.webContents.send('snipe:metrics', { pollRtt: pollRttBuffer.slice() });
 }
 
-async function pollServiceability(targets, pincode) {
+async function pollServiceability(targets, pincode, depth = 0) {
+  // Honor overload backoff before issuing a request — continued requests during
+  // a 529 block extend recovery (empirically ~5s silence → clean 200).
+  const cooldownMs = overloadRemainingMs();
+  if (cooldownMs > 0) {
+    throw new Error(`serviceability overload cooldown ${Math.ceil(cooldownMs / 1000)}s remaining`);
+  }
   const body = JSON.stringify({
     requestContext: { products: targets.map((target) => ({ productId: target.productId })), marketplace: 'FLIPKART' },
     locationContext: { pincode: String(pincode) },
   });
   const started = Date.now();
-  const response = await fetch(`https://${serviceabilityDC}.rome.api.flipkart.com/api/3/product/serviceability`, {
+  const response = await flipkartPollFetch(`https://${serviceabilityDC}.rome.api.flipkart.com/api/3/product/serviceability`, {
     method: 'POST',
     headers: {
+      // Browser-realistic header set. Without these, undici defaults to its
+      // own User-Agent (a bot signature) and omits Origin/Referer/Sec-Fetch-*,
+      // which Flipkart Shield fingerprints as non-browser. The desktop UA
+      // matches warmFlipkartSession() so Shield sees a consistent client
+      // across cookie-bearing requests instead of a UA flip between warmup
+      // and poll — another bot tell.
+      'User-Agent': WARM_UA,
+      'X-User-Agent': FK_DESKTOP_UA,
       Accept: '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
       'Content-Type': 'application/json',
-      'X-User-Agent': 'Mozilla/5.0 FKUA/msite/0.0.3/msite/Mobile',
+      Origin: 'https://www.flipkart.com',
+      Referer: 'https://www.flipkart.com/',
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-site',
+      DNT: '1',
       Cookie: cookieHeader(await browserCookies()),
     },
     body,
     signal: AbortSignal.timeout(FETCH_TIMEOUT.serviceability),
   });
   recordPollRtt(Date.now() - started);
-  const data = await response.json().catch(() => null);
+  let data = await response.json().catch(() => null);
+  if ((!response || response.status === 429) && depth < 2) {
+    try {
+      const fbResp = await flipkartPollFetch('https://www.flipkart.com/api/3/product/serviceability', {
+        method: 'POST',
+        headers: {
+          'User-Agent': WARM_UA,
+          'X-User-Agent': FK_DESKTOP_UA,
+          Accept: '*/*',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Content-Type': 'application/json',
+          Origin: 'https://www.flipkart.com',
+          Referer: 'https://www.flipkart.com/',
+          'Sec-Fetch-Dest': 'empty',
+          'Sec-Fetch-Mode': 'cors',
+          'Sec-Fetch-Site': 'same-site',
+          DNT: '1',
+          Cookie: cookieHeader(await browserCookies()),
+        },
+        body,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT.serviceability),
+      });
+      if (fbResp.ok) {
+        response = fbResp;
+        data = await response.json().catch(() => null);
+      }
+    } catch {}
+  }
   if (response.status === 406 && data?.ERROR_MESSAGE === 'DC Change') {
     const next = data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id;
     if (next) serviceabilityDC = next;
     return [];
   }
-  if (!response.ok) throw new Error(`serviceability HTTP ${response.status}`);
+  if (response.status === 403 && depth < 1) {
+    console.warn('[Snipe/poll] 403 from serviceability - re-warming session and retrying');
+    const currentPollProxy = (readState()?.settings?.pollProxy || '').trim();
+    if (currentPollProxy.includes('40000') || currentPollProxy.includes('warp') || currentPollProxy.includes('127.0.0.1')) {
+      console.log('[Snipe/poll] WARP proxy detected on 403; triggering auto IP rotation...');
+      rotateWarpService();
+      await delay(3000);
+      _pollProxyUrl = '';
+      _pollProxyAgent = null;
+    }
+    await warmFlipkartSession();
+    return pollServiceability(targets, pincode, 1);
+  }
+  // 529 = Flipkart telling us to back off. Our tracker research proved:
+  //   - rotating DC on 529 is HARMFUL (DC 3/4 trip Akamai cross-DC 403 wall)
+  //   - continued requests during the block EXTEND recovery
+  //   - 5s of silence reliably clears the WAF counter
+  // So we stay on the current DC, escalate the ladder, and the entry guard
+  // above skips subsequent polls until the backoff clears.
+  if (response.status === 529) {
+    triggerOverloadBackoff(`HTTP 529 on DC=${serviceabilityDC}`, response.headers.get('Retry-After'));
+    throw new Error(`serviceability HTTP 529 on DC=${serviceabilityDC} · ${OVERLOAD_BACKOFF_MS[overloadStreak - 1]}ms backoff`);
+  }
+  if (!response.ok) throw new Error(`serviceability HTTP ${response.status} on DC=${serviceabilityDC}`);
+  resetOverloadStreak();
   const responseObj = data?.RESPONSE || data?.response || {};
   const out = [];
   for (const target of targets) {
@@ -341,10 +631,32 @@ async function pollServiceability(targets, pincode) {
       || !!listing.deliveryInfo?.primaryOption?.text
       || (Array.isArray(listing.deliveryInfo?.fasterOptions) && listing.deliveryInfo.fasterOptions.length > 0);
     if (listing.available === true && serviceable) {
-      // Forward the buybox lid from the same response that said this listing
-      // was available, so checkout buys the exact seller-listing that flipped
-      // in — not whatever /api/4/page/fetch happens to return moments later.
-      out.push({ ...target, pollLid: listing.listingId || null });
+      // Check price guard BEFORE triggering checkout.
+      // Often a different third-party seller is in stock at a price way higher than maxPrice.
+      const currentPrice = Number(listing.pricing?.finalPrice?.value
+        ?? listing.pricing?.finalPrice?.decimalValue
+        ?? listing.pricing?.prices?.find((p) => p.priceType === 'FSP')?.value
+        ?? 0);
+      const effectiveMaxPrice = Number(target.maxPrice) || Number(readState().settings?.maxPrice) || 0;
+      if (effectiveMaxPrice > 0 && currentPrice > 0 && currentPrice > effectiveMaxPrice) {
+        console.log(`[Snipe/poll] skipping ${target.name} · price ₹${currentPrice} exceeds max ₹${effectiveMaxPrice}`);
+        continue;
+      }
+
+      // Dig into every known LID field in the serviceability response so we
+      // never have to make a separate /api/4/page/fetch round-trip per account.
+      // That round-trip (resolveListingId) causes 40+ concurrent fetches on a
+      // hot-drop fanout → ECONNRESET → 'fetch failed' errors in all lanes.
+      const lid =
+        listing.listingId
+        || listing.lid
+        || listing.buyBoxListingId
+        || listing.buyBoxLid
+        || listing.listingSummary?.listingId
+        || responseObj[target.productId]?.buyBoxLid
+        || responseObj[target.productId]?.lid
+        || null;
+      out.push({ ...target, pollLid: lid, detectedPrice: currentPrice });
     }
   }
   return out;
@@ -420,7 +732,7 @@ const batchLoginCtxs = new Map();
 async function loginFetchCtx(ctx, pathname, body, depth = 0) {
   const cookieStr = ctx.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
   const url = `https://${ctx.dc}.rome.api.flipkart.com${pathname}`;
-  const response = await fetch(url, {
+  const response = await flipkartFetch(url, {
     method: 'POST',
     redirect: 'manual',
     headers: { ...LOGIN_HEADERS, Cookie: cookieStr },
@@ -440,7 +752,7 @@ async function loginFetchCtx(ctx, pathname, body, depth = 0) {
 async function loginFetch(pathname, body, depth = 0) {
   const cookieHeader = (await browserCookies()).map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
   const dc = loginSession?.dc ?? 1;
-  const response = await fetch(`https://${dc}.rome.api.flipkart.com${pathname}`, {
+  const response = await flipkartFetch(`https://${dc}.rome.api.flipkart.com${pathname}`, {
     method: 'POST',
     credentials: 'include',
     redirect: 'manual',
@@ -615,24 +927,90 @@ function installElectronChromeBridge() {
           const ctx = checkoutContexts.get(message.ctxId);
           const cookies = ctx?.cookies?.length ? ctx.cookies : await browserCookies();
           const headers = { ...(message.headers || {}), Cookie: cookieHeader(cookies) };
-          const response = await fetch(message.url, {
-            method: message.method || 'GET',
-            headers,
-            body: message.body,
-            redirect: 'follow',
-            signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
-          });
-          const setCookies = typeof response.headers.getSetCookie === 'function'
-            ? response.headers.getSetCookie()
-            : [];
-          if (ctx) mergeSetCookies(ctx, setCookies, message.url);
-          return {
-            ok: true,
-            status: response.status,
-            statusText: response.statusText,
-            finalUrl: response.url,
-            bodyText: await response.text(),
-          };
+          // Retry transient network failures up to 3 times. During a hot-drop
+          // fanout with 40+ concurrent lanes, Flipkart load-balancers occasionally
+          // reset connections (ECONNRESET) or time out. A single retry clears most
+          // of these without burning the whole lane on a recoverable blip.
+          const FK_MAX_ATTEMPTS = 3;
+          let lastFetchErr;
+          for (let fkAttempt = 0; fkAttempt < FK_MAX_ATTEMPTS; fkAttempt++) {
+            if (fkAttempt > 0) {
+              const backoffMs = 400 * fkAttempt;
+              console.warn(`[Snipe/fetch] FK_FETCH retry ${fkAttempt}/${FK_MAX_ATTEMPTS - 1} · ${lastFetchErr?.message} · ${backoffMs}ms`);
+              await delay(backoffMs);
+            }
+            try {
+              // Use a shared undici Agent with keep-alive for checkout calls so TCP
+              // connections are reused across the pipeline steps (initiateCheckout
+              // → getPaymentToken → confirmOrder). Each new connection adds ~80ms
+              // for TLS handshake; keep-alive eliminates that on steps 2 and 3.
+              // Falls back to flipkartFetch (which handles checkout proxy) if undici
+              // is unavailable or a checkout proxy is configured.
+              let response;
+              const checkoutProxy = (readState()?.settings?.flipkartProxy || '').trim();
+              if (!checkoutProxy) {
+                try {
+                  const { fetch: undicicFetch, Agent } = require('undici');
+                  if (!global._checkoutAgent) {
+                    global._checkoutAgent = new Agent({
+                      keepAliveTimeout: 30_000,
+                      keepAliveMaxTimeout: 60_000,
+                      connections: 250,
+                      connect: { timeout: 15_000 },
+                    });
+                  }
+                  response = await undicicFetch(message.url, {
+                    method: message.method || 'GET',
+                    headers,
+                    body: message.body,
+                    redirect: 'follow',
+                    signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
+                    dispatcher: global._checkoutAgent,
+                  });
+                } catch (undiciErr) {
+                  console.warn('[Snipe/fetch] undici Agent unavailable, falling back to direct fetch:', undiciErr.message);
+                  response = await flipkartFetch(message.url, {
+                    method: message.method || 'GET',
+                    headers,
+                    body: message.body,
+                    redirect: 'follow',
+                    signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
+                  });
+                }
+              } else {
+                response = await flipkartFetch(message.url, {
+                  method: message.method || 'GET',
+                  headers,
+                  body: message.body,
+                  redirect: 'follow',
+                  signal: AbortSignal.timeout(FETCH_TIMEOUT.checkout),
+                });
+              }
+              const setCookies = typeof response.headers.getSetCookie === 'function'
+                ? response.headers.getSetCookie()
+                : [];
+              if (ctx) mergeSetCookies(ctx, setCookies, message.url);
+              return {
+                ok: true,
+                status: response.status,
+                statusText: response.statusText,
+                finalUrl: response.url,
+                bodyText: await response.text(),
+              };
+            } catch (err) {
+              lastFetchErr = err;
+              const causeText = err.cause ? ` (${err.cause.message || err.cause.code || err.cause})` : '';
+              console.warn(`[Snipe/fetch] attempt ${fkAttempt + 1} failed: ${err.message}${causeText}`);
+              const retryable = err.name === 'AbortError'
+                || /ECONNRESET|ENOTFOUND|ETIMEDOUT|fetch failed|network|socket/i.test(err.message)
+                || /ECONNRESET|ENOTFOUND|ETIMEDOUT|other side closed|client network socket disconnected/i.test(err.cause?.message || '');
+              if (!retryable) break;
+            }
+          }
+          const detail = lastFetchErr?.cause?.message
+            ? `${lastFetchErr.message}: ${lastFetchErr.cause.message}`
+            : (lastFetchErr?.message || 'FK_FETCH failed');
+          return { ok: false, error: detail };
         }
         return { ok: true };
       },
@@ -702,8 +1080,8 @@ function buildAppMenu() {
 }
 
 function createMainWindow() {
-  mainWindow = new BrowserWindow({ width: 1180, height: 820, minWidth: 920, minHeight: 650,
-    backgroundColor: '#0a0a0b', icon: path.join(__dirname, 'icon.png'),
+  mainWindow = new BrowserWindow({ width: 1260, height: 860, minWidth: 960, minHeight: 680,
+    backgroundColor: '#07090e', icon: path.join(__dirname, 'icon.png'),
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
   mainWindow.loadFile('index.html');
   // Hide-to-tray on close: keep the poller alive in the background.
@@ -842,6 +1220,7 @@ function checkoutConfig(config = {}) {
     affid: config.affiliateId || 'growthte',
     affExtParam2: config.affiliateExtParam || '1215048',
     deferUpi: config.paymentMode === 'upi',
+    maxPrice: Number(config.maxPrice) || 0,
   };
   if (out.pmode === 'creditcard') {
     const state = readState();
@@ -914,6 +1293,18 @@ function updateLane(id, patch) {
 }
 function clearLanes() { laneStates.clear(); broadcastLanes(); }
 
+// Classify a checkout error string into a short tag for the lane UI.
+// Tags are shown as colored badges so users can tell at a glance whether
+// a failure was a network blip, stock miss, auth expiry, or rate limit.
+function classifyCheckoutError(msg = '') {
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|network|socket/i.test(msg)) return 'NETWORK';
+  if (/not available|not serviceable|out of stock|no listing/i.test(msg)) return 'STOCK';
+  if (/not logged in|401|session expired|auth/i.test(msg)) return 'AUTH';
+  if (/429|rate.?limit/i.test(msg)) return 'RATE';
+  if (/price guard/i.test(msg)) return 'PRICE';
+  return 'ERR';
+}
+
 // Spread lanes across Flipkart DCs so N concurrent identical POSTs during a
 // drop aren't all hitting the same shard (which returns 500 under load and
 // signals a bot pattern). Random per-fanout offset so consecutive drops
@@ -950,7 +1341,20 @@ async function runParallelCheckout(targets, config) {
     const label = job.account ? `${job.target.name} · ${job.account.name}` : job.target.name;
     updateLane(job.jobId, { label, phase: 'queued', detail: `DC=${job.startDc}`, startedAt: Date.now() });
   });
-  const limit = Math.max(1, Math.min(Number(config.parallelism) || 1, jobs.length || 1));
+  // On tracker-detected hot drops we uncap parallelism: 20+ accounts queued
+  // behind parallelism=2 means the last account fires 20+ seconds after the
+  // first, long after stock is gone. Shield safety is preserved by the DC
+  // spread across accounts (`job.startDc` above) plus the per-lane jitter
+  // (40-120ms) added when a worker picks up its job — so N accounts hit N
+  // different DCs offset by tens of ms rather than N identical POSTs at t=0.
+  // Cold/manual runs still respect the configured `parallelism`.
+  const configuredCap = Math.max(1, Number(config.parallelism) || 1);
+  const limit = config.hotDrop
+    ? Math.max(1, Math.min(jobs.length, 10))
+    : Math.max(1, Math.min(configuredCap, jobs.length || 1));
+  if (config.hotDrop && jobs.length > limit) {
+    emit({ kind: 'action', text: `Hot drop · queueing ${jobs.length} lanes across ${limit} concurrent pipelines` });
+  }
   let cursor = 0;
   const worker = async (lane) => {
     while (cursor < jobs.length) {
@@ -962,7 +1366,7 @@ async function runParallelCheckout(targets, config) {
       emit({ kind: 'action', text: `Lane ${lane} starting ${label} · DC=${job.startDc} · jitter=${laneJitterMs}ms` });
       try {
         emit({ kind: 'action', text: `Checkout flow started · ${label}` });
-        const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc });
+        const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc, hotDrop: !!config.hotDrop });
         if (result?.openTab?.target) {
           // Key on productId (stable) so the persist:snipe-payment-* partition
           // is reused for the same product/account instead of leaking one on
@@ -992,7 +1396,12 @@ async function runParallelCheckout(targets, config) {
             ? `Order confirmed\n${label}\nOrder: ${result.orderRef}`
             : `Order submitted and confirmed\n${label}\nOrder ID unavailable in response; verify in Flipkart Orders`;
           emit({ kind: 'ok', text: text.replace(/\n/g, ' · ') });
-          telegramAlert(text, 'placed');
+          // Per-account Telegram: includes account name and order ref so you
+          // know exactly which account placed the order during a 40-lane fanout.
+          const tgText = result.orderRef
+            ? `✅ ORDER PLACED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\nOrder: ${result.orderRef}\nAmount: ₹${result.grandTotal ?? '?'}`
+            : `✅ ORDER SUBMITTED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\n(Order ID unavailable — check Flipkart Orders)`;
+          telegramAlert(tgText, 'placed');
           updateLane(job.jobId, { phase: 'done', detail: result.orderRef || 'placed' });
           recordOrder({ orderRef: result.orderRef, target: job.target, accountName: job.account?.name, grandTotal: result.grandTotal });
         }
@@ -1002,9 +1411,10 @@ async function runParallelCheckout(targets, config) {
         }
       } catch (error) {
         const reason = error?.message || String(error);
-        emit({ kind: 'err', text: `Failed: ${label} · ${reason}` });
-        telegramAlert(`Checkout failed\n${label}\n${reason}`, 'failed');
-        updateLane(job.jobId, { phase: 'error', detail: reason });
+        const errorKind = classifyCheckoutError(reason);
+        emit({ kind: 'err', text: `Failed: ${label} · [${errorKind}] ${reason}` });
+        telegramAlert(`❌ Checkout failed\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\n[${errorKind}] ${reason}`, 'failed');
+        updateLane(job.jobId, { phase: 'error', detail: reason, errorKind });
       } finally {
         // Persist refreshed session cookies (at/fk_ts etc.) back onto the saved
         // account so logins survive Flipkart's periodic token rotation.
@@ -1021,7 +1431,11 @@ async function runParallelCheckout(targets, config) {
       }
     }
   };
-  await Promise.all(Array.from({ length: limit }, (_, index) => worker(index + 1)));
+  const workers = Array.from({ length: limit }, async (_, index) => {
+    await delay(index * 60);
+    return worker(index + 1);
+  });
+  await Promise.all(workers);
   emit({ kind: 'ok', text: `Parallel checkout run complete · ${jobs.length} job${jobs.length === 1 ? '' : 's'}` });
 }
 
@@ -1034,18 +1448,63 @@ async function runTrackingLoop(targets, config, runId) {
     return;
   }
   emit({ kind: 'action', text: `API tracking active · ${targets.length} target${targets.length === 1 ? '' : 's'} · every ${initialConfig.pollInterval || 3}s · ${pincode}` });
+  await warmFlipkartSession();
   let emptyPolls = 0;
+  // Debounce the failure log — under a persistent block the same error fires
+  // every tick and floods the event panel with 100+ identical lines. Emit on
+  // the first failure of a streak, then once every 10 consecutive, then once
+  // when the tracker recovers. Dedupe on the error class (HTTP status / network
+  // category) rather than the full message, so DC rotation on 529 — which
+  // changes the DC numbers in every tick's message — doesn't defeat the limiter.
+  let failStreak = 0;
+  let lastFailClass = '';
+  const classifyFailure = (message) => {
+    const m = message.match(/HTTP (\d+)/);
+    if (m) return `http_${m[1]}`;
+    if (/timeout|aborted/i.test(message)) return 'timeout';
+    if (/fetch failed|network|ECONNRESET|ENOTFOUND/i.test(message)) return 'network';
+    return 'other';
+  };
+  const emitPollFailure = (message) => {
+    failStreak += 1;
+    const classKey = classifyFailure(message);
+    if (failStreak === 1 || classKey !== lastFailClass || failStreak % 10 === 0) {
+      emit({ kind: 'warn', text: `API poll failed · ${message}${failStreak > 1 ? ` (×${failStreak})` : ''}` });
+    }
+    lastFailClass = classKey;
+  };
+  const clearPollFailure = () => {
+    if (failStreak > 0) {
+      emit({ kind: 'info', text: `API poll recovered after ${failStreak} consecutive failure${failStreak === 1 ? '' : 's'}` });
+    }
+    failStreak = 0;
+    lastFailClass = '';
+  };
   while (trackingActive && trackingRunId === runId) {
+    // Auto-rearm: if we've been pinned at max-backoff for too long, re-warm the
+    // Flipkart session to break a stale-cookie / IP-block 529 cycle. Fires at
+    // most once per max-streak episode; resets after the first successful 200.
+    if (overloadAutoWarmScheduledAt > 0 && Date.now() >= overloadAutoWarmScheduledAt) {
+      overloadAutoWarmScheduledAt = 0;
+      emit({ kind: 'info', text: 'Persistent 529 block detected · auto-rewarming Flipkart session…' });
+      try {
+        await warmFlipkartSession();
+        resetOverloadStreak();
+        emit({ kind: 'info', text: 'Session rewarmed · backoff cleared · resuming poll…' });
+      } catch (warmErr) {
+        emit({ kind: 'warn', text: `Auto-rewarm failed · ${warmErr.message}` });
+      }
+    }
     try {
       // Reload the watchlist every cycle so targets added while engaged are
       // included without stopping/restarting the tracker.
       const liveState = readState();
-      const liveTargets = liveState.targets || [];
+      const liveTargets = (liveState.targets || []).filter((t) => t.active !== false);
       const liveConfig = { ...config, ...liveState.settings };
       const targetKey = (items) => items.map((item) => item.productId || item.id).join('|');
       if (targetKey(liveTargets) !== targetKey(targets)) {
         targets = liveTargets;
-        emit({ kind: 'info', text: `Watchlist updated · ${targets.length} target${targets.length === 1 ? '' : 's'}` });
+        emit({ kind: 'info', text: `Watchlist updated · ${targets.length} active target${targets.length === 1 ? '' : 's'}` });
       }
       const livePincode = String(liveConfig.pincode || '').trim();
       if (!/^\d{6}$/.test(livePincode)) {
@@ -1053,30 +1512,217 @@ async function runTrackingLoop(targets, config, runId) {
         await delay(1000);
         continue;
       }
+      if (!targets.length) {
+        emit({ kind: 'warn', text: 'API poll idle · no active targets selected' });
+        await delay(2000);
+        continue;
+      }
+      const cooldownMs = overloadRemainingMs();
+      if (cooldownMs > 0) {
+        emit({ kind: 'warn', text: `Serviceability backoff active · waiting ${Math.ceil(cooldownMs / 1000)}s for Akamai cooldown` });
+        await delay(Math.min(cooldownMs, 5000));
+        continue;
+      }
       const available = await pollServiceability(targets, livePincode);
+      clearPollFailure();
       const hits = available.filter((target) => !checkoutInFlight.has(target.productId)
         && !paymentReadyProducts.has(target.productId));
       if (hits.length) {
         emptyPolls = 0;
         hits.forEach((target) => checkoutInFlight.add(target.productId));
         emit({ kind: 'hit', text: `${hits.length} target${hits.length === 1 ? '' : 's'} available · starting checkout` });
-        runParallelCheckout(hits, liveConfig)
+        // Auto-burst: a hit means a drop is landing right now. Tighten poll
+        // cadence for the next 5 min so we catch sibling-target flips, quick
+        // restocks, or a retry window if the checkout fails — without waiting
+        // 3 seconds between polls. `extendOnly` so a longer manual burst that
+        // was already engaged isn't shortened.
+        engageBurst(AUTO_BURST_MS, `auto · ${hits.length} hit${hits.length === 1 ? '' : 's'}`, { extendOnly: true });
+        // Tracker-detected availability = hot drop by definition. Passes through
+        // to runCheckout so warmup is skipped and to runParallelCheckout so all
+        // saved accounts fan out simultaneously instead of queueing behind
+        // parallelism=2.
+        runParallelCheckout(hits, { ...liveConfig, hotDrop: true })
           .catch((error) => emit({ kind: 'err', text: `Checkout engine stopped · ${error.message}` }))
           .finally(() => hits.forEach((target) => checkoutInFlight.delete(target.productId)));
       } else if (++emptyPolls % 10 === 0) {
         emit({ kind: 'info', text: `API poll healthy · no available/serviceable target yet · ${targets.length} watched` });
       }
     } catch (error) {
-      emit({ kind: 'warn', text: `API poll failed · ${error.message}` });
+      emitPollFailure(error.message);
     }
-    const currentInterval = Number(readState().settings?.pollInterval || config.pollInterval || 3);
-    await delay(Math.max(1000, currentInterval * 1000));
+    const now = Date.now();
+    const burstActive = burstUntil > now;
+    const configured = Number(readState().settings?.pollInterval || config.pollInterval || 3);
+    const intervalMs = burstActive
+      ? BURST_POLL_MS
+      : Math.max(1000, configured * 1000);
+    // Broadcast remaining burst time so the renderer's button reflects
+    // main-side state (including auto-burst triggered by hits). Send once
+    // per tick — cheap, always accurate. Also sends 0 when burst just
+    // expired so the button clears itself.
+    mainWindow?.webContents.send('snipe:metrics', { burstMsLeft: burstActive ? burstUntil - now : 0 });
+    await delay(intervalMs);
   }
   emit({ kind: 'info', text: 'API tracking stopped' });
 }
 
-ipcMain.handle('state:get', () => readState());
-ipcMain.handle('state:save', (_, state) => { writeState(state); return state; });
+function assertLicensed() {
+  if (!licenseManager.isLicensed) {
+    throw new Error('Unauthorized: An active license session is required. Please log in.');
+  }
+}
+
+ipcMain.handle('auth:status', () => licenseManager.getStatus());
+ipcMain.handle('auth:login', async (_, credentials) => {
+  return await licenseManager.login(credentials?.email, credentials?.password);
+});
+ipcMain.handle('auth:register', async (_, credentials) => {
+  return await licenseManager.register(credentials?.email, credentials?.password);
+});
+ipcMain.handle('auth:logout', async (_, { unlinkDevice } = {}) => {
+  if (trackingActive) {
+    trackingActive = false;
+  }
+  return await licenseManager.logout(unlinkDevice);
+});
+ipcMain.handle('auth:get-hwid', () => licenseManager.hwid);
+
+ipcMain.handle('state:get', () => {
+  assertLicensed();
+  return readState();
+});
+ipcMain.handle('state:save', (_, state) => {
+  assertLicensed();
+  writeState(state);
+  return state;
+});
+// Pre-warm all saved accounts: refreshes each account's session cookies so they
+// don't expire by drop time. Blocked when the tracker is engaged — do NOT warm
+// during autobuy, it creates concurrent session mutations on shared cookie jars.
+ipcMain.handle('accounts:warm', async () => {
+  assertLicensed();
+  if (trackingActive) {
+    return { ok: false, error: 'Cannot warm accounts while tracker is active — stop the tracker first.' };
+  }
+  const st = readState();
+  const accounts = st.accounts || [];
+  if (!accounts.length) return { ok: false, error: 'No saved accounts to warm.' };
+  const results = [];
+  for (const account of accounts) {
+    if (!Array.isArray(account.cookies) || !account.cookies.length) {
+      results.push({ id: account.id, name: account.name, ok: false, error: 'No cookies' });
+      continue;
+    }
+    try {
+      const cookieStr = account.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      const response = await fetch('https://www.flipkart.com', {
+        method: 'GET',
+        headers: {
+          'User-Agent': WARM_UA,
+          Cookie: cookieStr,
+          Accept: 'text/html,application/xhtml+xml,*/*;q=0.9',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(12000),
+      });
+      // Refresh any Set-Cookie headers back into the account's jar
+      const setCookies = typeof response.headers.getSetCookie === 'function'
+        ? response.headers.getSetCookie() : [];
+      for (const raw of setCookies) {
+        const [pair] = raw.split(';');
+        const eqIdx = pair.indexOf('=');
+        if (eqIdx < 0) continue;
+        const name = pair.slice(0, eqIdx).trim();
+        const value = pair.slice(eqIdx + 1).trim();
+        const existing = account.cookies.find((c) => c.name === name);
+        if (existing) existing.value = value;
+        else account.cookies.push({ name, value, domain: '.flipkart.com', path: '/' });
+      }
+      account.lastWarmedAt = Date.now();
+      results.push({ id: account.id, name: account.name, ok: true, status: response.status });
+    } catch (err) {
+      results.push({ id: account.id, name: account.name, ok: false, error: err.message });
+    }
+    // Small pause between accounts to avoid hammering Flipkart
+    await delay(300);
+  }
+  // Persist refreshed cookies
+  writeState({ ...st, accounts });
+  const ok = results.filter((r) => r.ok).length;
+  emit({ kind: 'info', text: `Account pre-warm complete \u00b7 ${ok}/${accounts.length} sessions refreshed` });
+  return { ok: true, results };
+});
+ipcMain.handle('proxy:test', async (_, proxyUrl) => {
+  const url = (proxyUrl || readState()?.settings?.pollProxy || '').trim();
+  if (!url) return { ok: false, error: 'No proxy configured. Enter a residential or WARP proxy URL first.' };
+  const started = Date.now();
+  try {
+    const { fetch: proxiedFetch } = require('undici');
+    const agent = getOrCreateProxyAgent(url);
+    const res = await proxiedFetch('https://api.ipify.org?format=json', {
+      dispatcher: agent,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const elapsed = Date.now() - started;
+    return { ok: true, ip: data.ip, latencyMs: elapsed };
+  } catch (err) {
+    return { ok: false, error: err.message, latencyMs: Date.now() - started };
+  }
+});
+ipcMain.handle('warp:rotate', async () => {
+  const result = rotateWarpService();
+  _pollProxyUrl = '';
+  _pollProxyAgent = null;
+  _proxyUrl = '';
+  _proxyAgent = null;
+  return result;
+});
+ipcMain.handle('address:align-all', async () => {
+  const state = readState();
+  const accounts = state.accounts || [];
+  const targetAddressId = state.settings?.addressId?.trim();
+  const pincode = state.settings?.addressPincode || state.settings?.pincode;
+  if (!accounts.length) return { ok: false, error: 'No saved accounts.' };
+  if (!targetAddressId) return { ok: false, error: 'Configure ADDRESS ID in Runtime settings first.' };
+  const engine = await loadCheckoutEngine();
+  const sampleUrl = (state.targets || []).find((t) => t.url)?.url || null;
+  const results = [];
+  for (const account of accounts) {
+    const ctx = engine.createCheckoutContext(account);
+    checkoutContexts.set(ctx.id, { cookies: [...(account.cookies || [])], accountId: account.id });
+    try {
+      const contacts = await engine.listAddresses(ctx, sampleUrl);
+      const selected = contacts.find((c) => c.selected === true);
+      const currentId = selected?.id || selected?.contactId || null;
+      if (currentId === targetAddressId) {
+        results.push({ accountName: account.name, ok: true, detail: 'already default' });
+        emit({ kind: 'ok', text: `Address aligned · ${account.name} · already active (${targetAddressId})` });
+        continue;
+      }
+      const lst = (state.targets || []).find((t) => t.listingId)?.listingId;
+      if (lst) {
+        const { cartRefID, selectedAddressId } = await engine.initiateCheckout(ctx, lst, 1, {});
+        if (selectedAddressId !== targetAddressId) {
+          await engine.switchCheckoutAddress(ctx, cartRefID, targetAddressId, pincode);
+        }
+        results.push({ accountName: account.name, ok: true, detail: 'switched default' });
+        emit({ kind: 'ok', text: `Address aligned · ${account.name} · switched default to ${targetAddressId}` });
+      } else {
+        results.push({ accountName: account.name, ok: false, error: 'No listing ID in targets to initiate switch' });
+      }
+    } catch (err) {
+      results.push({ accountName: account.name, ok: false, error: err.message });
+      emit({ kind: 'err', text: `Address alignment failed · ${account.name} · ${err.message}` });
+    } finally {
+      checkoutContexts.delete(ctx.id);
+    }
+    await delay(300);
+  }
+  return { ok: true, results };
+});
 ipcMain.handle('account:capture-current', async () => {
   try {
     const cookies = await browserCookies();
@@ -1130,6 +1776,13 @@ ipcMain.handle('login:batch-send', async (_, items) => {
       dc: 1, identifier: phone, nickname: item.nickname,
     };
     try {
+      const { response: statusRes, data: statusData } = await loginFetchCtx(ctx, '/api/6/user/signup/status', { loginId: [phone], supportAllStates: true });
+      const accountStatus = statusData?.RESPONSE?.userDetails?.[phone];
+      if (statusRes.status === 200 && ['NOT_FOUND', 'NOT_REGISTERED'].includes(accountStatus)) {
+        results.push({ id: item.id, ok: false, skipped: true, error: 'No Flipkart account' });
+        await delay(350);
+        continue;
+      }
       const { response, data } = await loginFetchCtx(ctx, '/api/7/user/otp/generate', { loginId: phone });
       if (response.status !== 200) {
         const code = data?.errorCode || data?.RESPONSE?.errorCode;
@@ -1202,6 +1855,7 @@ ipcMain.handle('data:export-desktop', async () => {
   catch (error) { return { ok: false, error: error.message }; }
 });
 ipcMain.handle('session:open', () => {
+  assertLicensed();
   if (sessionWindow && !sessionWindow.isDestroyed()) { sessionWindow.focus(); return true; }
   sessionWindow = new BrowserWindow({ width: 1200, height: 800, title: 'Flipkart session', webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
   sessionWindow.on('closed', () => { sessionWindow = null; });
@@ -1227,6 +1881,7 @@ ipcMain.handle('session:open', () => {
   return true;
 });
 ipcMain.handle('targets:launch', async (_, payload) => {
+  assertLicensed();
   const { targets, config } = payload;
   trackingActive = true;
   trackingRunId += 1;
@@ -1260,21 +1915,74 @@ ipcMain.handle('address:push-all', async (_, addressData) => {
     const ctx = engine.createCheckoutContext(account);
     checkoutContexts.set(ctx.id, { cookies: [...(account.cookies || [])], accountId: account.id });
     try {
-      await engine.addAddress(ctx, addressData);
+      const addResult = await engine.addAddress(ctx, addressData);
       const updated = checkoutContexts.get(ctx.id)?.cookies;
-      if (updated?.length) {
-        const liveState = readState();
-        const idx = liveState.accounts.findIndex((a) => a.id === account.id);
-        if (idx >= 0) {
-          liveState.accounts[idx] = { ...liveState.accounts[idx], cookies: [...updated] };
-          writeStateDebounced(liveState);
-        }
+      const liveState = readState();
+      const idx = liveState.accounts.findIndex((a) => a.id === account.id);
+      if (idx >= 0) {
+        const patch = {};
+        if (updated?.length) patch.cookies = [...updated];
+        if (addResult?._contactId) patch.lastAddressId = addResult._contactId;
+        liveState.accounts[idx] = { ...liveState.accounts[idx], ...patch };
+        writeStateDebounced(liveState);
       }
       results.push({ accountName: account.name, ok: true });
-      emit({ kind: 'ok', text: `Address added · ${account.name}` });
+      emit({ kind: 'ok', text: `Address added · ${account.name}${addResult?._contactId ? ` · id=${addResult._contactId}` : ''}` });
     } catch (err) {
       results.push({ accountName: account.name, ok: false, error: err.message });
       emit({ kind: 'err', text: `Address failed · ${account.name} · ${err.message}` });
+    } finally {
+      checkoutContexts.delete(ctx.id);
+    }
+  }
+  return { ok: true, results };
+});
+ipcMain.handle('address:reset-all', async (_, addressData) => {
+  const state = readState();
+  const accounts = state.accounts || [];
+  if (!accounts.length) return { ok: false, error: 'No saved accounts.' };
+  const firstTargetUrl = (state.targets || []).find((t) => t.url)?.url || null;
+  if (firstTargetUrl) emit({ kind: 'info', text: `Address reset · using ${(state.targets[0]?.name || 'first target')} to enumerate existing addresses` });
+  const engine = await loadCheckoutEngine();
+  const results = [];
+  for (const account of accounts) {
+    const ctx = engine.createCheckoutContext(account);
+    checkoutContexts.set(ctx.id, { cookies: [...(account.cookies || [])], accountId: account.id });
+    try {
+      const contacts = await engine.listAddresses(ctx, firstTargetUrl);
+      emit({ kind: 'info', text: `Address list · ${account.name} · ${contacts.length} found` });
+      // Also include the stored contactId from the last PUSH TO ALL (fallback when
+      // listAddresses can't enumerate fresh accounts' addresses via checkout).
+      const storedId = account.lastAddressId || null;
+      const contactIdsToDelete = new Set(
+        contacts.map((c) => c.id || c.contactId || c.addressId || c.contact_id).filter(Boolean)
+      );
+      if (storedId) contactIdsToDelete.add(storedId);
+      let deleted = 0;
+      for (const contactId of contactIdsToDelete) {
+        try {
+          await engine.deleteAddress(ctx, contactId);
+          deleted++;
+        } catch (err) {
+          emit({ kind: 'warn', text: `Address delete failed · ${account.name} · ${contactId} · ${err.message}` });
+        }
+      }
+      const addResult = await engine.addAddress(ctx, addressData);
+      const updated = checkoutContexts.get(ctx.id)?.cookies;
+      const liveState = readState();
+      const idx = liveState.accounts.findIndex((a) => a.id === account.id);
+      if (idx >= 0) {
+        const patch = {};
+        if (updated?.length) patch.cookies = [...updated];
+        if (addResult?._contactId) patch.lastAddressId = addResult._contactId;
+        liveState.accounts[idx] = { ...liveState.accounts[idx], ...patch };
+        writeStateDebounced(liveState);
+      }
+      results.push({ accountName: account.name, ok: true, deleted });
+      emit({ kind: 'ok', text: `Address reset · ${account.name} · ${deleted} removed, 1 added` });
+    } catch (err) {
+      results.push({ accountName: account.name, ok: false, error: err.message });
+      emit({ kind: 'err', text: `Address reset failed · ${account.name} · ${err.message}` });
     } finally {
       checkoutContexts.delete(ctx.id);
     }
@@ -1334,6 +2042,129 @@ ipcMain.handle('imap:fetch-otps', async (_, identifiers) => {
   }
 });
 ipcMain.handle('telegram:test', async () => telegramSend('Snipe Desktop · Telegram test alert · ' + new Date().toLocaleString()));
+ipcMain.handle('tracking:burst', (_, durationMs) => {
+  // durationMs: 0 to cancel, otherwise clamp into [30s, BURST_MAX_MS].
+  if (!durationMs || Number(durationMs) <= 0) {
+    engageBurst(0);
+    emit({ kind: 'info', text: 'Burst-mode polling disabled' });
+    return { ok: true, burstUntil: 0 };
+  }
+  engageBurst(Number(durationMs), 'manual');
+  return { ok: true, burstUntil };
+});
+// ── Plus ID / tier checker ────────────────────────────────────────────────────
+// Calls /4/user/state for a quick INACTIVE vs UNKNOWN split, then for UNKNOWN
+// accounts opens a hidden BrowserWindow in an isolated cookie partition to
+// render the Plus page and read the tier text from the DOM.
+ipcMain.handle('accounts:check-plus', async () => {
+  const st = readState();
+  const accounts = st.accounts || [];
+  if (!accounts.length) return { ok: false, error: 'No saved accounts.' };
+
+  const FK_HEADERS = {
+    'User-Agent': WARM_UA,
+    'X-User-Agent': FK_DESKTOP_UA,
+    'Content-Type': 'application/json',
+    'Accept': 'application/json',
+    'Origin': 'https://www.flipkart.com',
+    'Referer': 'https://www.flipkart.com/plus',
+  };
+
+  const results = [];
+
+  for (const account of accounts) {
+    // ── 1. Expired / no cookies ──
+    if (!Array.isArray(account.cookies) || !account.cookies.length) {
+      results.push({ name: account.name, tier: 'Expired' });
+      emit({ kind: 'info', text: `Plus check · ${account.name} · Expired (no cookies)` });
+      continue;
+    }
+
+    // ── 2. user/state → INACTIVE vs UNKNOWN ──
+    let memberState = 'error';
+    try {
+      const cookieStr = account.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+      const res = await fetch('https://1.rome.api.flipkart.com/4/user/state', {
+        method: 'POST',
+        headers: { ...FK_HEADERS, Cookie: cookieStr },
+        body: '{}',
+        signal: AbortSignal.timeout(12000),
+      });
+      const data = await res.json();
+      const lockin = data.RESPONSE?.versionedData?.lockinResponse;
+      const isLoggedIn = !!(data.RESPONSE?.meta?.loc || data.RESPONSE?.versionedData?.userService);
+      if (!isLoggedIn || !lockin) memberState = 'expired';
+      else memberState = lockin.userMembershipState || 'expired';
+    } catch { memberState = 'error'; }
+
+    if (memberState === 'expired' || memberState === 'error') {
+      results.push({ name: account.name, tier: 'Expired' });
+      emit({ kind: 'info', text: `Plus check · ${account.name} · Expired` });
+      await delay(300);
+      continue;
+    }
+    if (memberState === 'INACTIVE') {
+      results.push({ name: account.name, tier: 'Normal' });
+      emit({ kind: 'info', text: `Plus check · ${account.name} · Normal` });
+      await delay(300);
+      continue;
+    }
+
+    // ── 3. UNKNOWN → open hidden window to render Plus page ──
+    let tier = 'Plus';
+    try {
+      const partId = `plus-chk-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const ses = session.fromPartition(partId, { cache: false });
+
+      for (const cookie of account.cookies) {
+        await ses.cookies.set({
+          url: `https://${(cookie.domain || '.flipkart.com').replace(/^\./, '')}/`,
+          name: cookie.name,
+          value: cookie.value,
+          domain: cookie.domain || '.flipkart.com',
+          path: cookie.path || '/',
+          secure: !!cookie.secure,
+          httpOnly: !!cookie.httpOnly,
+          ...(cookie.expirationDate ? { expirationDate: cookie.expirationDate } : {}),
+        }).catch(() => {});
+      }
+
+      const win = new BrowserWindow({
+        show: false,
+        width: 1024, height: 768,
+        webPreferences: { session: ses, nodeIntegration: false, contextIsolation: true },
+      });
+
+      tier = await Promise.race([
+        new Promise((resolve) => setTimeout(() => resolve('Plus'), 25000)),
+        new Promise((resolve) => {
+          win.webContents.once('did-finish-load', async () => {
+            try {
+              await delay(2500);
+              const text = await win.webContents.executeJavaScript('document.body.innerText || ""');
+              if (/black\s+(?:quarterly\s+)?member|you'?re a\s+\S+\s+black/i.test(text)) resolve('Black');
+              else if (/gold\s+member|you'?re a\s+\S+\s+gold/i.test(text)) resolve('Gold');
+              else if (/plus\s+member|you'?re a\s+\S+\s+plus/i.test(text)) resolve('Plus');
+              else resolve('Plus');
+            } catch { resolve('Plus'); }
+          });
+          win.webContents.once('did-fail-load', () => resolve('Plus'));
+          win.loadURL('https://www.flipkart.com/plus').catch(() => resolve('Plus'));
+        }),
+      ]);
+
+      if (!win.isDestroyed()) win.destroy();
+      try { await ses.clearStorageData(); } catch {}
+    } catch { tier = 'Plus'; }
+
+    results.push({ name: account.name, tier });
+    emit({ kind: 'ok', text: `Plus check · ${account.name} · ${tier}` });
+    await delay(500);
+  }
+
+  return { ok: true, results };
+});
+
 ipcMain.handle('lanes:stop', (_, jobId) => {
   // Per-lane cancel of an in-flight checkout requires engine-level abort
   // support; not wired yet. For now, mark the lane as cancelled in the UI so
@@ -1345,12 +2176,21 @@ ipcMain.handle('lanes:stop', (_, jobId) => {
   return { ok: true };
 });
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
   if (!singleInstance) return;
   hydrateState();
   buildAppMenu();
   createMainWindow();
   createTray();
+
+  try {
+    await licenseManager.init((reason) => {
+      mainWindow?.webContents.send('auth:revoked', { reason });
+    });
+  } catch (err) {
+    console.warn('[License] Initialization error:', err.message);
+  }
+
   app.on('second-instance', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();

@@ -29,12 +29,19 @@ contextBridge.exposeInMainWorld('snipe', {
     return () => ipcRenderer.removeListener('snipe:upi-status', handler);
   },
   stopLane: (laneId) => ipcRenderer.invoke('lanes:stop', laneId),
+  enableBurst: (durationMs) => ipcRenderer.invoke('tracking:burst', durationMs),
   pushAddressToAll: (addressData) => ipcRenderer.invoke('address:push-all', addressData),
+  resetAddressAll: (addressData) => ipcRenderer.invoke('address:reset-all', addressData),
   batchSendOtp: (items) => ipcRenderer.invoke('login:batch-send', items),
   batchVerifyOtp: (verifications) => ipcRenderer.invoke('login:batch-verify', verifications),
   imapTest: () => ipcRenderer.invoke('imap:test'),
   imapFetchOtps: (identifiers) => ipcRenderer.invoke('imap:fetch-otps', identifiers),
   testTelegram: () => ipcRenderer.invoke('telegram:test'),
+  warmAccounts: () => ipcRenderer.invoke('accounts:warm'),
+  checkPlusTiers: () => ipcRenderer.invoke('accounts:check-plus'),
+  testProxy: (proxyUrl) => ipcRenderer.invoke('proxy:test', proxyUrl),
+  rotateWarp: () => ipcRenderer.invoke('warp:rotate'),
+  alignAddresses: () => ipcRenderer.invoke('address:align-all'),
   onMenuAction: (callback) => {
     const handler = (_, action) => callback(action);
     ipcRenderer.on('snipe:menu', handler);
@@ -49,5 +56,15 @@ contextBridge.exposeInMainWorld('snipe', {
     const handler = (_, metrics) => callback(metrics);
     ipcRenderer.on('snipe:metrics', handler);
     return () => ipcRenderer.removeListener('snipe:metrics', handler);
+  },
+  authStatus: () => ipcRenderer.invoke('auth:status'),
+  authLogin: (credentials) => ipcRenderer.invoke('auth:login', credentials),
+  authRegister: (credentials) => ipcRenderer.invoke('auth:register', credentials),
+  authLogout: (unlinkDevice) => ipcRenderer.invoke('auth:logout', { unlinkDevice }),
+  authGetHwid: () => ipcRenderer.invoke('auth:get-hwid'),
+  onAuthRevoked: (callback) => {
+    const handler = (_, payload) => callback(payload);
+    ipcRenderer.on('auth:revoked', handler);
+    return () => ipcRenderer.removeListener('auth:revoked', handler);
   }
 });

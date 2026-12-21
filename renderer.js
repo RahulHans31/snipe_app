@@ -25,8 +25,93 @@ function beep(kind){
   }catch{}
 }
 function accountCount(){return state.accounts?.length||1;}
-function targetSubline(t){const fanout=accountCount();return `PID ${escapeHtml(t.productId||'?')} · ${fanout} account${fanout===1?'':'s'}${state.accounts?.length?'':' (current session)'}`;}
-function render(){ renderCards(); $('target-count').textContent=`${state.targets.length} READY`; const map={pincode:'pincode',payment:'paymentMode',quantity:'quantity',poll:'pollInterval',parallelism:'parallelism',bank:'bank',vpa:'vpa',addressId:'addressId',addressPincode:'addressPincode',telegramToken:'telegramToken',telegramChatId:'telegramChatId'}; for(const [id,key] of Object.entries(map)) $(id).value=state.settings[key]??''; for(const id of ['conditionalBuy','supercoins','gst']) $(id).checked=state.settings[id]===true; for(const id of ['notifyPlaced','notifyFailed']) $(id).checked=state.settings[id]!==false; if($('sound'))$('sound').checked=state.settings.sound===true; $('target-list').innerHTML=state.targets.length?state.targets.map(t=>`<div class="target"><div><div class="target-name">${escapeHtml(t.name)}</div><div class="target-url">${targetSubline(t)}</div></div><button class="remove" data-id="${t.id}">REMOVE</button></div>`).join(''):'<div class="empty">No targets acquired.<br><span class="hint">Paste a Flipkart product URL containing <code>?pid=</code>. Example: <code>flipkart.com/nothing-phone-1/p/itmxxx?pid=MOBGCDMK9F9EYT4T</code></span></div>'; $('account-list').innerHTML=state.accounts.length?state.accounts.map(a=>`<div class="target"><div><div class="target-name">${escapeHtml(a.name)}</div><div class="target-url">${a.cookies?.length||0} cookies · saved account</div></div><button class="remove account-remove" data-id="${a.id}">REMOVE</button></div>`).join(''):'<div class="empty">No saved accounts.<br><span class="hint">Use LOGIN VIA OTP for new sessions, or CAPTURE CURRENT to save the browser cookies you already have.</span></div>'; validateFields(); renderLog(); renderLanes(); }
+let targetSearch='';
+let activeFilterOnly=false;
+function targetSubline(t){
+  const fanout = accountCount();
+  const pidPart = `<span class="pill-chip pill-pid" title="Product ID">PID ${escapeHtml(t.productId||'?')}</span>`;
+  const lidPart = t.listingId ? `<span class="pill-chip pill-lid" title="Listing ID">LID ${escapeHtml(t.listingId)}</span>` : '';
+  const pricePart = t.maxPrice ? `<span class="pill-chip pill-price" title="Target max price guard">Max ₹${Number(t.maxPrice).toLocaleString('en-IN')}</span>` : '<span class="pill-chip pill-price global" title="Uses global fallback price">Global Fallback</span>';
+  const acctPart = `<span class="pill-chip pill-acct">${fanout} acct${fanout===1?'':'s'}</span>`;
+  return `${pidPart} ${lidPart} ${pricePart} ${acctPart}`;
+}
+function renderTargets(){
+  const activeCount = state.targets.filter(t => t.active !== false).length;
+  $('target-count').textContent = `${activeCount} / ${state.targets.length} ACTIVE`;
+  
+  const armedCount = state.targets.filter(t => t.maxPrice && t.maxPrice > 0).length;
+  if ($('stat-armed')) $('stat-armed').textContent = armedCount;
+  if ($('stat-total')) $('stat-total').textContent = state.targets.length;
+  if ($('stat-accounts')) $('stat-accounts').textContent = state.accounts?.length || 1;
+
+  const q = (targetSearch || '').trim().toLowerCase();
+  const visible = state.targets.filter(t => {
+    if (activeFilterOnly && t.active === false) return false;
+    if (!q) return true;
+    return (t.name || '').toLowerCase().includes(q) ||
+           (t.productId || '').toLowerCase().includes(q) ||
+           (t.listingId || '').toLowerCase().includes(q);
+  });
+
+  $('target-list').innerHTML = visible.length
+    ? visible.map(t => {
+        const isActive = t.active !== false;
+        return `<div class="target ${isActive ? '' : 'standby'}" data-id="${t.id}">
+          <div class="target-main-wrap">
+            <input type="checkbox" class="target-toggle" data-id="${t.id}" ${isActive ? 'checked' : ''} title="Toggle active polling">
+            <div class="target-info">
+              <div class="target-name">
+                <span class="target-badge ${isActive ? 'active' : 'standby'}">${isActive ? 'ACTIVE' : 'STANDBY'}</span>
+                <span class="product-title" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>
+              </div>
+              <div class="target-url">${targetSubline(t)}</div>
+            </div>
+          </div>
+          <div class="target-actions">
+            <div class="target-price-wrap" title="Max price guard for this item (0 = use global)">
+              <span class="price-symbol">₹</span>
+              <input class="target-maxprice" data-id="${t.id}" type="number" min="0" placeholder="Max ₹" value="${t.maxPrice || ''}">
+            </div>
+            <button class="remove" data-id="${t.id}" title="Remove target">✕</button>
+          </div>
+        </div>`;
+      }).join('')
+    : state.targets.length
+      ? '<div class="empty">No targets matching search.<br><span class="hint">Clear the search or active-only filter above to view all targets.</span></div>'
+      : '<div class="empty">No targets acquired.<br><span class="hint">Paste a Flipkart product URL containing <code>?pid=</code>.</span></div>';
+}
+
+function renderSettings(){
+  const map = {
+    pincode: 'pincode', payment: 'paymentMode', quantity: 'quantity', poll: 'pollInterval',
+    parallelism: 'parallelism', bank: 'bank', vpa: 'vpa', addressId: 'addressId',
+    addressPincode: 'addressPincode', telegramToken: 'telegramToken', telegramChatId: 'telegramChatId',
+    flipkartProxy: 'flipkartProxy', pollProxy: 'pollProxy', maxPrice: 'maxPrice'
+  };
+  for (const [id, key] of Object.entries(map)) $(id).value = state.settings[key] ?? '';
+  for (const id of ['conditionalBuy', 'supercoins', 'gst']) $(id).checked = state.settings[id] === true;
+  for (const id of ['notifyPlaced', 'notifyFailed']) $(id).checked = state.settings[id] !== false;
+  if ($('sound')) $('sound').checked = state.settings.sound === true;
+  validateFields();
+}
+
+function render(){
+  renderCards();
+  renderTargets();
+  renderSettings();
+  $('account-list').innerHTML = state.accounts.length
+    ? state.accounts.map(a => `<div class="target">
+        <div class="target-info">
+          <div class="target-name">${escapeHtml(a.name)}</div>
+          <div class="target-url">${a.cookies?.length || 0} cookies · ${a.lastWarmedAt ? `warmed ${Math.round((Date.now() - a.lastWarmedAt) / 60000)}m ago` : 'not warmed'}</div>
+        </div>
+        <button class="remove account-remove" data-id="${a.id}">REMOVE</button>
+      </div>`).join('')
+    : '<div class="empty">No saved accounts.<br><span class="hint">Use LOGIN VIA OTP for new sessions, or CAPTURE CURRENT to save the browser cookies you already have.</span></div>';
+
+  renderLog();
+  renderLanes();
+}
 function updateConditionalFields(){ const mode=$('payment').value; $('bank').closest('label').parentElement.hidden=mode!=='netbank'; $('vpa').closest('label').parentElement.hidden=mode!=='upi'; $('addressId').closest('label').parentElement.hidden=!['cod','upi','netbank','creditcard','emi'].includes(mode); if($('card-mgmt'))$('card-mgmt').hidden=mode!=='creditcard'; }
 function last4(pan){const digits=String(pan||'').replace(/\D/g,'');return digits.length>=4?digits.slice(-4):digits;}
 function normalizeExpiry(v){const digits=String(v||'').replace(/\D/g,'').slice(0,4);if(digits.length<3)return digits;return `${digits.slice(0,2)}/${digits.slice(2)}`;}
@@ -52,14 +137,146 @@ function fmtWhen(ts){const d=new Date(ts);return `${d.toLocaleDateString()} ${d.
 function renderOrders(){const el=$('orders-list');if(!el)return;const orders=state.orders||[];$('orders-count').textContent=orders.length;el.innerHTML=orders.length?orders.map(o=>`<div class="order"><div><strong>${escapeHtml(o.orderRef||'—')}</strong> · ${escapeHtml(o.targetName||'')}</div><div>${escapeHtml(o.accountName||'')} · ${fmtWhen(o.at)}${o.grandTotal?` · ₹${escapeHtml(String(o.grandTotal))}`:''}</div></div>`).join(''):'<div class="empty">No orders yet.<br><span class="hint">Successful checkouts land here with their OD… reference.</span></div>';}
 function renderPresets(){const el=$('presets-list');if(!el)return;const presets=state.presets||[];el.innerHTML=presets.length?presets.map(p=>`<div class="preset"><span>${escapeHtml(p.name)}</span><span><button class="load" data-load="${escapeHtml(p.name)}">LOAD</button> <button data-del="${escapeHtml(p.name)}">DELETE</button></span></div>`).join(''):'<div class="empty">No presets saved.<br><span class="hint">Save your current runtime settings as a preset for quick switching between drop configurations.</span></div>';}
 function drawSparkline(values){const svg=$('latency-spark');if(!svg)return;if(!values||!values.length){svg.innerHTML='';return;}const w=120,h=24;const max=Math.max(...values,1);const step=values.length>1?w/(values.length-1):0;const points=values.map((v,i)=>`${(i*step).toFixed(1)},${(h-(v/max)*h).toFixed(1)}`).join(' ');const avg=values.reduce((a,b)=>a+b,0)/values.length;svg.innerHTML=`<polyline points="${points}"/>`;svg.setAttribute('title',`poll RTT last ${values.length} · avg ${Math.round(avg)}ms · max ${max}ms`);}
-function renderLanes(){const el=$('lanes');if(!lanes.length){el.innerHTML='';stopLaneTicker();return;}const now=Date.now();el.innerHTML=lanes.map(l=>{const elapsed=l.startedAt?fmtElapsed(now-l.startedAt):'';return `<div class="lane" data-phase="${escapeHtml(l.phase)}"><span>${escapeHtml(l.label)}</span><span>${escapeHtml(l.phase.toUpperCase())}${l.detail?` · ${escapeHtml(l.detail)}`:''}${elapsed?` · ${elapsed}`:''}</span></div>`;}).join('');startLaneTicker();}
+function renderLanes(){const el=$('lanes');if(!lanes.length){el.innerHTML='';stopLaneTicker();return;}const now=Date.now();el.innerHTML=lanes.map(l=>{const elapsed=l.startedAt?fmtElapsed(now-l.startedAt):'';const kindBadge=l.phase==='error'&&l.errorKind?`<span class="lane-kind" data-kind="${escapeHtml(l.errorKind)}">${escapeHtml(l.errorKind)}</span>`:'';return `<div class="lane" data-phase="${escapeHtml(l.phase)}"><span>${escapeHtml(l.label)}</span><span>${kindBadge}${escapeHtml(l.phase.toUpperCase())}${l.detail?` · ${escapeHtml(l.detail)}`:''}${elapsed?` · ${elapsed}`:''}</span></div>`;}).join('');startLaneTicker();}
 function startLaneTicker(){if(laneTicker)return;const anyRunning=()=>lanes.some(l=>['queued','running','payment','upi'].includes(l.phase));if(!anyRunning())return;laneTicker=setInterval(()=>{if(!anyRunning()){stopLaneTicker();return;}renderLanes();},1000);}
 function stopLaneTicker(){if(laneTicker){clearInterval(laneTicker);laneTicker=null;}}
-async function save(){ state.settings={...state.settings,pincode:$('pincode').value.trim(),paymentMode:$('payment').value,quantity:Number($('quantity').value),pollInterval:Number($('poll').value),parallelism:Number($('parallelism').value),bank:$('bank').value.trim(),vpa:$('vpa').value.trim(),addressId:$('addressId').value.trim(),addressPincode:$('addressPincode').value.trim(),conditionalBuy:$('conditionalBuy').checked,supercoins:$('supercoins').checked,gst:$('gst').checked,telegramToken:$('telegramToken').value.trim(),telegramChatId:$('telegramChatId').value.trim(),notifyPlaced:$('notifyPlaced').checked,notifyFailed:$('notifyFailed').checked,sound:$('sound')?.checked===true}; await window.snipe.saveState(state); validateFields();}
-$('add').onclick=async()=>{try{const t=productFromUrl($('url').value.trim());state.targets.push(t);$('url').value='';$('error').textContent='';await window.snipe.saveState(state);render();toast(`Target added: ${t.name}`);}catch(e){$('error').textContent=e.message;}};
+async function save(){ state.settings={...state.settings,pincode:$('pincode').value.trim(),paymentMode:$('payment').value,quantity:Number($('quantity').value),pollInterval:Number($('poll').value),parallelism:Number($('parallelism').value),bank:$('bank').value.trim(),vpa:$('vpa').value.trim(),addressId:$('addressId').value.trim(),addressPincode:$('addressPincode').value.trim(),conditionalBuy:$('conditionalBuy').checked,supercoins:$('supercoins').checked,gst:$('gst').checked,telegramToken:$('telegramToken').value.trim(),telegramChatId:$('telegramChatId').value.trim(),notifyPlaced:$('notifyPlaced').checked,notifyFailed:$('notifyFailed').checked,sound:$('sound')?.checked===true,flipkartProxy:$('flipkartProxy')?.value.trim()||'',pollProxy:$('pollProxy')?.value.trim()||'',maxPrice:Number($('maxPrice')?.value)||0}; await window.snipe.saveState(state); validateFields();}
+$('add').onclick=async()=>{try{const t=productFromUrl($('url').value.trim());state.targets.push(t);$('url').value='';$('error').textContent='';await window.snipe.saveState(state);renderTargets();toast(`Target added: ${t.name}`);}catch(e){$('error').textContent=e.message;}};
 $('url').onkeydown=e=>{if(e.key==='Enter')$('add').click()};
-$('target-list').onclick=async e=>{if(e.target.classList.contains('remove')){state.targets=state.targets.filter(t=>t.id!==e.target.dataset.id);await window.snipe.saveState(state);render();}};
-['pincode','payment','quantity','poll','parallelism','bank','vpa','addressId','addressPincode','conditionalBuy','supercoins','gst','telegramToken','telegramChatId','notifyPlaced','notifyFailed'].forEach(id=>$(id).addEventListener('change',save));
+$('target-list').onclick=async e=>{if(e.target.classList.contains('remove')){state.targets=state.targets.filter(t=>t.id!==e.target.dataset.id);await window.snipe.saveState(state);renderTargets();}};
+$('target-list').addEventListener('change', async e => {
+  if (e.target.classList.contains('target-toggle')) {
+    const id = e.target.dataset.id;
+    const t = state.targets.find(x => x.id === id);
+    if (t) {
+      t.active = e.target.checked;
+      const card = e.target.closest('.target');
+      if (card) {
+        card.classList.toggle('standby', !t.active);
+        const badge = card.querySelector('.target-badge');
+        if (badge) {
+          badge.className = `target-badge ${t.active ? 'active' : 'standby'}`;
+          badge.textContent = t.active ? 'ACTIVE' : 'STANDBY';
+        }
+      }
+      const activeCount = state.targets.filter(x => x.active !== false).length;
+      $('target-count').textContent = `${activeCount} / ${state.targets.length} ACTIVE`;
+      await window.snipe.saveState(state);
+    }
+  } else if (e.target.classList.contains('target-maxprice')) {
+    const id = e.target.dataset.id;
+    const t = state.targets.find(x => x.id === id);
+    if (t) {
+      const val = Number(e.target.value) || 0;
+      t.maxPrice = val > 0 ? val : null;
+      await window.snipe.saveState(state);
+      const card = e.target.closest('.target');
+      if (card) {
+        const sub = card.querySelector('.target-url');
+        if (sub) sub.innerHTML = targetSubline(t);
+      }
+      const armedCount = state.targets.filter(x => x.maxPrice && x.maxPrice > 0).length;
+      if ($('stat-armed')) $('stat-armed').textContent = armedCount;
+    }
+  }
+});
+let searchDebounceTimer = null;
+if ($('target-search')) {
+  $('target-search').addEventListener('input', e => {
+    targetSearch = e.target.value;
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(renderTargets, 60);
+  });
+}
+if ($('targets-select-all')) $('targets-select-all').onclick = async () => { state.targets.forEach(t => t.active = true); await window.snipe.saveState(state); renderTargets(); toast('All targets active'); };
+if ($('targets-deselect-all')) $('targets-deselect-all').onclick = async () => { state.targets.forEach(t => t.active = false); await window.snipe.saveState(state); renderTargets(); toast('All targets set to standby'); };
+if ($('targets-active-filter')) $('targets-active-filter').onclick = () => { activeFilterOnly = !activeFilterOnly; $('targets-active-filter').classList.toggle('active', activeFilterOnly); $('targets-active-filter').textContent = activeFilterOnly ? 'ACTIVE (FILTERED)' : 'ACTIVE ONLY'; renderTargets(); };
+if ($('use-warp-btn')) {
+  $('use-warp-btn').onclick = async () => {
+    $('pollProxy').value = 'socks5h://127.0.0.1:40000';
+    await save();
+    toast('Cloudflare WARP proxy configured');
+    if ($('test-proxy-btn')) $('test-proxy-btn').click();
+  };
+}
+if ($('rotate-warp-btn')) {
+  $('rotate-warp-btn').onclick = async () => {
+    const btn = $('rotate-warp-btn');
+    const st = $('proxy-status');
+    btn.disabled = true;
+    st.textContent = 'Rotating Cloudflare WARP IP…';
+    st.style.color = 'var(--muted)';
+    try {
+      const res = await window.snipe.rotateWarp();
+      if (res && res.ok) {
+        st.textContent = 'WARP rotated. Re-testing IP…';
+        setTimeout(() => {
+          if ($('test-proxy-btn')) $('test-proxy-btn').click();
+        }, 3000);
+      } else {
+        st.textContent = `✖ WARP rotation failed: ${res?.error || 'Check service'}`;
+        st.style.color = 'var(--err)';
+      }
+    } catch (err) {
+      st.textContent = `✖ ${err.message}`;
+      st.style.color = 'var(--err)';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($('test-proxy-btn')) {
+  $('test-proxy-btn').onclick = async () => {
+    const proxy = $('pollProxy').value.trim();
+    const btn = $('test-proxy-btn');
+    const st = $('proxy-status');
+    if (!proxy) { st.textContent = 'Enter a proxy URL first.'; st.style.color = 'var(--err)'; return; }
+    btn.disabled = true;
+    st.textContent = 'Testing residential proxy…';
+    st.style.color = 'var(--muted)';
+    try {
+      const res = await window.snipe.testProxy(proxy);
+      if (res.ok) {
+        st.textContent = `✓ IP: ${res.ip} · ${res.latencyMs}ms (Akamai Rome ready)`;
+        st.style.color = 'var(--ok)';
+      } else {
+        st.textContent = `✗ Failed: ${res.error || 'Connection error'}`;
+        st.style.color = 'var(--err)';
+      }
+    } catch (err) {
+      st.textContent = `✗ ${err.message}`;
+      st.style.color = 'var(--err)';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+if ($('align-address-btn')) {
+  $('align-address-btn').onclick = async () => {
+    const btn = $('align-address-btn');
+    const st = $('align-status');
+    btn.disabled = true;
+    st.textContent = 'Aligning default address across accounts…';
+    st.style.color = 'var(--muted)';
+    try {
+      const res = await window.snipe.alignAddresses();
+      if (res.ok) {
+        const okCount = (res.results || []).filter(r => r.ok).length;
+        st.textContent = `✓ Aligned ${okCount}/${res.results?.length || 0} accounts to default address`;
+        st.style.color = 'var(--ok)';
+      } else {
+        st.textContent = `✗ ${res.error || 'Address alignment failed'}`;
+        st.style.color = 'var(--err)';
+      }
+    } catch (err) {
+      st.textContent = `✗ ${err.message}`;
+      st.style.color = 'var(--err)';
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
+['pincode','payment','quantity','poll','parallelism','bank','vpa','addressId','addressPincode','conditionalBuy','supercoins','gst','telegramToken','telegramChatId','notifyPlaced','notifyFailed','flipkartProxy','pollProxy','maxPrice'].forEach(id=>$(id).addEventListener('change',save));
 ['pincode','vpa','addressPincode'].forEach(id=>$(id).addEventListener('input',validateFields));
 $('payment').addEventListener('change',updateConditionalFields);
 if($('add-card-btn'))$('add-card-btn').onclick=openCardForm;
@@ -102,6 +319,29 @@ function openAccountForm(source){accountCaptureSource=source;$('account-form').h
 function closeAccountForm(){$('account-form').hidden=true;$('account-nickname').value='';$('account-cookie-header').value='';}
 $('capture-account').onclick=()=>openAccountForm('current');
 $('paste-account').onclick=()=>openAccountForm('paste');
+if($('warm-accounts-btn')){$('warm-accounts-btn').onclick=async()=>{const btn=$('warm-accounts-btn');const status=$('warm-status');if(!state.accounts?.length){status.textContent='No saved accounts to warm.';status.style.color='var(--err)';return;}btn.disabled=true;status.style.color='var(--ok)';status.textContent=`Warming ${state.accounts.length} account${state.accounts.length===1?'':'s'}…`;const r=await window.snipe.warmAccounts();btn.disabled=false;if(!r?.ok){status.textContent=r?.error||'Warm failed.';status.style.color='var(--err)';return;}const ok=r.results?.filter(x=>x.ok).length??0;status.textContent=`✓ ${ok}/${r.results?.length??0} sessions refreshed`;status.style.color='var(--ok)';const st=await window.snipe.getState();state.accounts=st.accounts||[];render();setTimeout(()=>{status.textContent='';},6000);};};
+if($('check-plus-btn')){
+  let _plusResults=null;
+  const TIER_COLOR={'Normal':'var(--muted,#888)','Plus':'#2a55e5','Gold':'#b8860b','Black':'#333','Expired':'var(--err)'};
+  $('check-plus-btn').onclick=async()=>{
+    const btn=$('check-plus-btn');const wrap=$('plus-results-wrap');const summary=$('plus-results-summary');const table=$('plus-results-table');
+    if(!state.accounts?.length){toast('No saved accounts.',err);return;}
+    btn.disabled=true;summary.textContent=`Checking ${state.accounts.length} accounts…`;wrap.hidden=false;table.innerHTML='';
+    const r=await window.snipe.checkPlusTiers();
+    btn.disabled=false;
+    if(!r?.ok){summary.textContent=r?.error||'Check failed.';return;}
+    _plusResults=r.results||[];
+    const counts={};
+    _plusResults.forEach(x=>{counts[x.tier]=(counts[x.tier]||0)+1;});
+    summary.textContent=Object.entries(counts).map(([t,n])=>`${t}: ${n}`).join('  ·  ');
+    table.innerHTML=_plusResults.map(x=>`<div style="display:flex;gap:12px;padding:2px 0;border-bottom:1px solid #222"><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(x.name)}</span><span style="color:${TIER_COLOR[x.tier]||'#fff'};font-weight:bold;min-width:60px">${escapeHtml(x.tier)}</span></div>`).join('');
+  };
+  if($('plus-csv-btn'))$('plus-csv-btn').onclick=()=>{
+    if(!_plusResults?.length)return;
+    const csv='Account Name,Tier\n'+_plusResults.map(x=>`"${x.name.replace(/"/g,'""')}","${x.tier}"`).join('\n');
+    const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='flipkart_plus_tiers.csv';a.click();
+  };
+}
 $('cancel-account').onclick=closeAccountForm;
 $('save-account').onclick=async()=>{const name=$('account-nickname').value.trim();if(!name){$('error').textContent='Enter an account nickname.';return}$('save-account').disabled=true;let result;if(accountCaptureSource==='current')result=await window.snipe.captureCurrentAccount();else result=await window.snipe.parseAccountCookies($('account-cookie-header').value.trim());$('save-account').disabled=false;if(!result?.ok){$('error').textContent=result?.error||'Account capture failed.';return}if(await addCapturedAccount(accountCaptureSource==='current'?'electron-session':'cookie-header',result.cookies,name))closeAccountForm();};
 let loginRequestId=null;
@@ -123,8 +363,8 @@ function renderBatchGrid(){
     <div class="batch-row" data-id="${item.id}">
       <span class="identifier" title="${escapeHtml(item.identifier)}">${escapeHtml(item.identifier)}</span>
       <input class="batch-nickname" data-id="${item.id}" value="${escapeHtml(item.nickname)}" placeholder="Nickname" maxlength="24">
-      <input class="batch-otp" data-id="${item.id}" inputmode="numeric" maxlength="8" placeholder="${item.status==='ok'?'✓ saved':item.requestId?'Enter OTP':'—'}" ${!item.requestId||item.status==='ok'?'disabled':''}>
-      <span class="batch-row-status ${item.status}">${item.status==='ok'?'SAVED':item.status==='err'?escapeHtml(item.error||'ERR'):'OTP SENT'}</span>
+      <input class="batch-otp" data-id="${item.id}" inputmode="numeric" maxlength="8" placeholder="${item.status==='ok'?'✓ saved':item.requestId?'Enter OTP':'—'}" ${!item.requestId||item.status==='ok'||item.status==='skip'?'disabled':''}>
+      <span class="batch-row-status ${item.status}">${item.status==='ok'?'SAVED':item.status==='skip'?'NO ACCT':item.status==='err'?escapeHtml(item.error||'ERR'):'OTP SENT'}</span>
     </div>`).join('');
 }
 let _imapPollTimer=null;
@@ -162,14 +402,15 @@ $('batch-send-btn').onclick=async()=>{
   $('batch-status').textContent=`Sending ${batchItems.length} OTP${batchItems.length===1?'':'s'}…`;
   const results=await window.snipe.batchSendOtp(batchItems.map(i=>({id:i.id,identifier:i.identifier,nickname:i.nickname})));
   $('batch-send-btn').disabled=false;
-  results.forEach(r=>{const item=batchItems.find(i=>i.id===r.id);if(!item)return;if(r.ok){item.requestId=r.requestId;item.status='pending';}else{item.status='err';item.error=r.error||'failed';}});
+  results.forEach(r=>{const item=batchItems.find(i=>i.id===r.id);if(!item)return;if(r.ok){item.requestId=r.requestId;item.status='pending';}else if(r.skipped){item.status='skip';}else{item.status='err';item.error=r.error||'failed';}});
   const sent=results.filter(r=>r.ok).length;
-  const failed=results.filter(r=>!r.ok).length;
-  $('batch-summary').textContent=`${sent} OTP${sent===1?'':'s'} sent${failed?` · ${failed} failed`:''} · fill in OTPs as they arrive then click VERIFY ALL`;
+  const skipped=results.filter(r=>r.skipped).length;
+  const failed=results.filter(r=>!r.ok&&!r.skipped).length;
+  $('batch-summary').textContent=`${sent} OTP${sent===1?'':'s'} sent${skipped?` · ${skipped} skipped (no account)`:''}${failed?` · ${failed} failed`:''} · fill in OTPs then click VERIFY ALL`;
   $('batch-status').textContent='';
   $('batch-step-1').hidden=true;$('batch-step-2').hidden=false;
   renderBatchGrid();
-  if(state.settings.imapHost&&state.settings.imapUser&&state.settings.imapPassword)startImapPoll();
+  if(sent&&state.settings.imapHost&&state.settings.imapUser&&state.settings.imapPassword)startImapPoll();
 };
 $('batch-verify-btn').onclick=async()=>{
   const pending=batchItems.filter(i=>i.requestId&&i.status==='pending');
@@ -224,6 +465,23 @@ $('addr-submit').onclick=async()=>{
   $('addr-status').textContent=`Done: ${ok} added${fail?`, ${fail} failed`:'.'}`;
   toast(`Address pushed to ${ok}/${result.results.length} account${result.results.length===1?'':'s'}`);
 };
+$('addr-reset-submit').onclick=async()=>{
+  const addressData={name:$('addr-name').value.trim(),phone:$('addr-phone').value.trim(),addressLine1:$('addr-line1').value.trim(),addressLine2:$('addr-line2').value.trim(),city:$('addr-city').value.trim(),state:$('addr-state').value.trim(),pincode:$('addr-pincode').value.trim(),locationTypeTag:$('addr-type').value};
+  if(!addressData.name||!addressData.phone||!addressData.addressLine1||!addressData.city||!addressData.state||!addressData.pincode){$('addr-status').textContent='Fill all required fields.';return;}
+  if(!/^\d{10}$/.test(addressData.phone)){$('addr-status').textContent='Phone must be 10 digits (no +91).';return;}
+  if(!/^\d{6}$/.test(addressData.pincode)){$('addr-status').textContent='Pincode must be 6 digits.';return;}
+  if(!state.accounts.length){$('addr-status').textContent='No saved accounts.';return;}
+  $('addr-reset-submit').disabled=true;
+  $('addr-status').textContent=`Resetting addresses on ${state.accounts.length} account${state.accounts.length===1?'':'s'}…`;
+  const result=await window.snipe.resetAddressAll(addressData);
+  $('addr-reset-submit').disabled=false;
+  if(!result?.ok){$('addr-status').textContent=result?.error||'Failed.';return;}
+  const ok=result.results.filter(r=>r.ok).length;
+  const fail=result.results.filter(r=>!r.ok).length;
+  const totalDeleted=result.results.reduce((s,r)=>s+(r.deleted||0),0);
+  $('addr-status').textContent=`Done: ${totalDeleted} old addresses removed, ${ok} new added${fail?`, ${fail} failed`:'.'}`;
+  toast(`Addresses reset on ${ok}/${result.results.length} account${result.results.length===1?'':'s'}`);
+};
 $('import-data').onclick=async()=>{const result=await window.snipe.importExtensionData();if(result?.ok){state=result.state;state.settings={...defaults.settings,...state.settings};render();toast('Extension data imported');}else if(result?.error)$('error').textContent=result.error;};
 $('export-data').onclick=async()=>{const result=await window.snipe.exportDesktopData();if(result?.ok)toast(`Backup saved: ${result.path}`);else if(result?.error)$('error').textContent=result.error;};
 document.querySelectorAll('.log-filters button').forEach(btn=>{btn.addEventListener('click',()=>{logFilter=btn.dataset.filter;document.querySelectorAll('.log-filters button').forEach(b=>b.classList.toggle('active',b===btn));renderLog();});});
@@ -242,22 +500,52 @@ $('log')?.addEventListener('click',async e=>{if(e.target.classList.contains('cop
 if($('token-toggle')){$('token-toggle').onclick=()=>{const f=$('telegramToken');const shown=f.type==='text';f.type=shown?'password':'text';$('token-toggle').textContent=shown?'👁':'🙈';};}
 if($('test-telegram')){$('test-telegram').onclick=async()=>{await save();$('test-telegram').disabled=true;const r=await window.snipe.testTelegram();$('test-telegram').disabled=false;if(r?.ok)toast('Telegram test sent');else toast(r?.error||'Telegram test failed','err');};}
 $('session').onclick=()=>window.snipe.openSession();
+// Burst mode: forces 500ms polling for 10 min (manual) or 5 min (auto on hit).
+// UI reflects main-side state via snipe:metrics `burstMsLeft`, so the button
+// updates the same whether the user clicked it or the tracker auto-engaged it
+// after detecting a stock hit. Click during active burst to cancel early.
+let burstEndsAt=0;let burstUiTicker=null;
+function renderBurst(){
+  const left=Math.max(0,burstEndsAt-Date.now());
+  if(left<=0){$('burst').textContent='BURST';$('burst').classList.remove('active');if(burstUiTicker){clearInterval(burstUiTicker);burstUiTicker=null;}return;}
+  const m=Math.floor(left/60000);const s=Math.floor((left%60000)/1000);
+  $('burst').textContent=`BURST ${m}:${String(s).padStart(2,'0')}`;$('burst').classList.add('active');
+}
+function setBurstEndsAt(ts){
+  burstEndsAt=ts;
+  renderBurst();
+  if(ts>Date.now()&&!burstUiTicker)burstUiTicker=setInterval(renderBurst,1000);
+}
+$('burst').onclick=async()=>{
+  if(burstEndsAt>Date.now()){await window.snipe.enableBurst(0);setBurstEndsAt(0);return;}
+  await window.snipe.enableBurst(10*60*1000);
+  // Optimistic UI: main will echo the real value on the next metrics tick.
+  setBurstEndsAt(Date.now()+10*60*1000);
+};
 let engaged=false;
 async function toggleEngage(){
-  if(engaged){ await window.snipe.stop(); engaged=false; $('status').textContent='STANDBY'; $('engage').textContent='ENGAGE'; return; }
-  if(!state.targets.length){$('error').textContent='Add at least one target.';return}
-  await save(); engaged=true; $('status').textContent='ENGAGED'; $('engage').textContent='STOP LANES';
-  const laneCount=Math.max(1,Number(state.settings.parallelism)||1); const targets=state.targets.map((t,i)=>({...t,lane:(i%laneCount)+1}));
+  if(engaged){
+    await window.snipe.stop();
+    engaged=false;
+    $('status').textContent='STANDBY';
+    $('status').classList.remove('engaged');
+    $('engage').textContent='ENGAGE';
+    $('engage').classList.remove('engaged');
+    return;
+  }
+  const activeTargets = state.targets.filter(t => t.active !== false);
+  if(!activeTargets.length){$('error').textContent='No active targets selected. Check at least 1 target to engage.';return;}
+  await save();
+  engaged=true;
+  $('status').textContent='ENGAGED';
+  $('status').classList.add('engaged');
+  $('engage').textContent='STOP LANES';
+  $('engage').classList.add('engaged');
+  const laneCount=Math.max(1,Number(state.settings.parallelism)||1);
+  const targets=activeTargets.map((t,i)=>({...t,lane:(i%laneCount)+1}));
   await window.snipe.launch({targets,config:state.settings});
 }
-// Hold-to-confirm on STOP LANES prevents accidental fat-finger stops during a
-// drop. First click when engaged flips into "hold" mode; releasing before 1s
-// cancels. Only applies when currently engaged.
-let holdTimer=null;let holding=false;
-$('engage').addEventListener('mousedown',()=>{if(!engaged)return;holding=true;$('engage').textContent='HOLD…';holdTimer=setTimeout(()=>{if(holding){holding=false;$('engage').textContent='STOPPING';toggleEngage();}},900);});
-$('engage').addEventListener('mouseup',()=>{if(!engaged||!holding)return;holding=false;clearTimeout(holdTimer);holdTimer=null;$('engage').textContent='STOP LANES';toast('Hold STOP LANES for 1s to confirm','info');});
-$('engage').addEventListener('mouseleave',()=>{if(!holding)return;holding=false;clearTimeout(holdTimer);holdTimer=null;$('engage').textContent='STOP LANES';});
-$('engage').onclick=e=>{if(engaged){e.preventDefault();return;}toggleEngage();};
+$('engage').onclick=()=>toggleEngage();
 $('clear').onclick=async()=>{state.events=[];await window.snipe.saveState(state);renderLog();};
 document.addEventListener('keydown',e=>{
   if(e.target.matches('input,textarea,select'))return;
@@ -275,6 +563,252 @@ window.snipe.onMenuAction?.(({action})=>{
 window.snipe.onEvent(appendEvent);
 window.snipe.onLanes(list=>{lanes=Array.isArray(list)?list:[];renderLanes();});
 window.snipe.onOrders?.(orders=>{state.orders=Array.isArray(orders)?orders:[];if(document.querySelector('[data-tab-panel="orders"]:not([hidden])'))renderOrders();});
-window.snipe.onMetrics?.(m=>{drawSparkline(m?.pollRtt||[]);});
+window.snipe.onMetrics?.(m=>{if(Array.isArray(m?.pollRtt))drawSparkline(m.pollRtt);if(typeof m?.burstMsLeft==='number')setBurstEndsAt(m.burstMsLeft>0?Date.now()+m.burstMsLeft:0);});
 window.snipe.onUpiStatus(payload=>{if(payload?.kind==='success'){toast(`UPI paid${payload.orderRef?` · ${payload.orderRef}`:''}`);beep('ok');}else if(payload?.kind==='failed'){toast(`UPI failed: ${payload.reason||'unknown'}`,'err');beep('err');}});
-(async()=>{state={...defaults,...await window.snipe.getState()};state.settings={...defaults.settings,...state.settings};state.accounts=state.accounts||[];state.cards=state.cards||[];state.orders=state.orders||[];render();updateConditionalFields();})();
+async function initAppState() {
+  try {
+    const fetched = await window.snipe.getState();
+    state = { ...defaults, ...fetched };
+    state.settings = { ...defaults.settings, ...state.settings };
+    state.accounts = state.accounts || [];
+    state.cards = state.cards || [];
+    state.orders = state.orders || [];
+    render();
+    updateConditionalFields();
+  } catch (err) {
+    console.warn('Failed to hydrate state:', err);
+  }
+}
+
+let currentAuthUser = null;
+let currentHwid = '';
+
+function setupLicenseGate() {
+  const gateEl = $('login-gate');
+  const formEl = $('gate-auth-form');
+  const errEl = $('gate-error');
+  const btnEl = $('gate-submit');
+  const btnText = $('gate-btn-text');
+  const copyBtn = $('gate-hwid-copy');
+  const userBadge = $('user-badge');
+
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      if (!currentHwid) return;
+      try {
+        await navigator.clipboard.writeText(currentHwid);
+        copyBtn.textContent = 'COPIED!';
+        setTimeout(() => { copyBtn.textContent = 'COPY'; }, 2000);
+      } catch {}
+    };
+  }
+
+  if (formEl) {
+    formEl.onsubmit = async (e) => {
+      e.preventDefault();
+      const email = $('gate-email').value.trim();
+      const password = $('gate-password').value;
+      if (!email || !password) return;
+
+      btnEl.disabled = true;
+      btnText.textContent = 'AUTHENTICATING...';
+      errEl.style.display = 'none';
+
+      try {
+        const res = await window.snipe.authLogin({ email, password });
+        if (!res.ok) {
+          errEl.textContent = res.error || 'Authentication failed.';
+          errEl.style.display = 'block';
+          btnEl.disabled = false;
+          btnText.textContent = 'AUTHENTICATE & UNLOCK';
+          return;
+        }
+
+        currentAuthUser = res.user;
+        gateEl.style.display = 'none';
+        btnEl.disabled = false;
+        btnText.textContent = 'AUTHENTICATE & UNLOCK';
+        $('gate-password').value = '';
+
+        updateUserBadge(currentAuthUser);
+        await initAppState();
+        toast('Authenticated · License unlocked');
+      } catch (err) {
+        errEl.textContent = err.message || 'Network error connecting to license server.';
+        errEl.style.display = 'block';
+        btnEl.disabled = false;
+        btnText.textContent = 'AUTHENTICATE & UNLOCK';
+      }
+    };
+  }
+
+  const tabLogin = $('gate-tab-login');
+  const tabReg = $('gate-tab-reg');
+  const regForm = $('gate-reg-form');
+  const regErr = $('reg-error');
+  const regSuccess = $('reg-success');
+  const regBtn = $('reg-submit');
+  const regBtnText = $('reg-btn-text');
+
+  if (tabLogin && tabReg) {
+    tabLogin.onclick = () => {
+      tabLogin.classList.add('active');
+      tabReg.classList.remove('active');
+      formEl.style.display = 'flex';
+      regForm.style.display = 'none';
+      errEl.style.display = 'none';
+    };
+    tabReg.onclick = () => {
+      tabReg.classList.add('active');
+      tabLogin.classList.remove('active');
+      formEl.style.display = 'none';
+      regForm.style.display = 'flex';
+      regErr.style.display = 'none';
+      regSuccess.style.display = 'none';
+    };
+  }
+
+  if (regForm) {
+    regForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const email = $('reg-email').value.trim();
+      const password = $('reg-password').value;
+      if (!email || !password) return;
+
+      regBtn.disabled = true;
+      regBtnText.textContent = 'REGISTERING...';
+      regErr.style.display = 'none';
+      regSuccess.style.display = 'none';
+
+      try {
+        const res = await window.snipe.authRegister({ email, password });
+        if (!res.ok) {
+          regErr.textContent = res.error || 'Registration failed.';
+          regErr.style.display = 'block';
+          regBtn.disabled = false;
+          regBtnText.textContent = 'REGISTER & BIND DEVICE';
+          return;
+        }
+
+        regSuccess.innerHTML = `<div>✓ Account registered: <strong>${escapeHtml(res.email)}</strong></div><div style="margin-top: 4px; font-size: 11px;">Pending approval. Tap the WhatsApp button below to activate your 1-Month license (₹5,000).</div>`;
+        regSuccess.style.display = 'block';
+        regBtn.disabled = false;
+        regBtnText.textContent = 'ACCOUNT CREATED';
+
+        // Update WhatsApp button prefill
+        const waBtn = $('gate-whatsapp-btn');
+        if (waBtn) {
+          const waText = encodeURIComponent(`Hi Rahul, I registered on Snipe with email: ${email}.\nI want to activate my 1-Month subscription (₹5,000).\nMy Machine HWID is: ${currentHwid || 'NEW-DEVICE'}`);
+          waBtn.href = `https://wa.me/919138601433?text=${waText}`;
+        }
+      } catch (err) {
+        regErr.textContent = err.message || 'Registration request failed.';
+        regErr.style.display = 'block';
+        regBtn.disabled = false;
+        regBtnText.textContent = 'REGISTER & BIND DEVICE';
+      }
+    };
+  }
+
+  const accModal = $('account-modal');
+  const accClose = $('account-close');
+  const accBackdrop = $('account-modal-backdrop');
+  const accUnlinkBtn = $('acc-unlink-btn');
+  const accLogoutBtn = $('acc-logout-btn');
+
+  function openAccountModal() {
+    if (!currentAuthUser) return;
+    $('acc-email').textContent = currentAuthUser.email || '-';
+    $('acc-expires').textContent = currentAuthUser.expires_at || 'ACTIVE';
+    $('acc-hwid').textContent = currentHwid || '-';
+    accModal.style.display = 'flex';
+  }
+
+  function closeAccountModal() {
+    accModal.style.display = 'none';
+  }
+
+  if (userBadge) userBadge.onclick = openAccountModal;
+  if (accClose) accClose.onclick = closeAccountModal;
+  if (accBackdrop) accBackdrop.onclick = closeAccountModal;
+
+  if (accUnlinkBtn) {
+    accUnlinkBtn.onclick = async () => {
+      if (!confirm('Unlink this machine from your account? You will be signed out and can activate on your MacBook or new PC.')) return;
+      accUnlinkBtn.disabled = true;
+      await window.snipe.authLogout(true);
+      accUnlinkBtn.disabled = false;
+      closeAccountModal();
+      currentAuthUser = null;
+      userBadge.style.display = 'none';
+      gateEl.style.display = 'flex';
+      toast('Device unlinked successfully');
+    };
+  }
+
+  if (accLogoutBtn) {
+    accLogoutBtn.onclick = async () => {
+      accLogoutBtn.disabled = true;
+      await window.snipe.authLogout(false);
+      accLogoutBtn.disabled = false;
+      closeAccountModal();
+      currentAuthUser = null;
+      userBadge.style.display = 'none';
+      gateEl.style.display = 'flex';
+      toast('Signed out');
+    };
+  }
+
+  window.snipe.onAuthRevoked?.(({ reason }) => {
+    currentAuthUser = null;
+    userBadge.style.display = 'none';
+    gateEl.style.display = 'flex';
+    errEl.textContent = reason || 'Session has expired or was revoked by server.';
+    errEl.style.display = 'block';
+  });
+}
+
+function updateUserBadge(user) {
+  const badge = $('user-badge');
+  const emailTag = $('user-email-tag');
+  const expiryTag = $('user-expiry-tag');
+  if (!badge) return;
+
+  if (user && user.email) {
+    emailTag.textContent = user.email;
+    if (user.expires_at) {
+      const expDate = new Date(user.expires_at);
+      expiryTag.textContent = expDate.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }).toUpperCase();
+    }
+    badge.style.display = 'inline-flex';
+  } else {
+    badge.style.display = 'none';
+  }
+}
+
+(async () => {
+  setupLicenseGate();
+  try {
+    const authStatus = await window.snipe.authStatus();
+    currentHwid = authStatus?.hwid || '';
+    if ($('gate-hwid')) $('gate-hwid').textContent = currentHwid;
+
+    const waBtn = $('gate-whatsapp-btn');
+    if (waBtn) {
+      const waText = encodeURIComponent(`Hi Rahul, I want to buy a 1-Month Snipe PRO subscription (₹5,000).\nMy Machine HWID is: ${currentHwid || 'NEW-DEVICE'}`);
+      waBtn.href = `https://wa.me/919138601433?text=${waText}`;
+    }
+
+    if (authStatus && authStatus.isLicensed && authStatus.user) {
+      currentAuthUser = authStatus.user;
+      $('login-gate').style.display = 'none';
+      updateUserBadge(currentAuthUser);
+      await initAppState();
+    } else {
+      $('login-gate').style.display = 'flex';
+    }
+  } catch (err) {
+    console.error('License check failed:', err);
+    $('login-gate').style.display = 'flex';
+  }
+})();
