@@ -45,7 +45,8 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          npx electron-builder --mac --arm64 --x64 --publish never
+          npx electron-builder --mac --arm64 --publish never --config.dmg.title="Snipe Desktop 0.2.0 arm64"
+          npx electron-builder --mac --x64 --publish never --config.dmg.title="Snipe Desktop 0.2.0 x64"
           ls -lh dist/*.dmg dist/*.zip
 
       - name: Build No-Auth macOS (.dmg + .zip for arm64 & x64)
@@ -90,8 +91,13 @@ jobs:
           node --check auth/licenseManager.js
           node --check renderer.js
 
-          npx electron-builder --mac --arm64 --x64 --publish never \
+          npx electron-builder --mac --arm64 --publish never \
             --config.directories.output=dist-noauth \
+            --config.dmg.title="Snipe Desktop 0.2.0 NoAuth arm64" \
+            --config.mac.artifactName="Snipe-Desktop-\${version}-NoAuth-\${arch}.\${ext}"
+          npx electron-builder --mac --x64 --publish never \
+            --config.directories.output=dist-noauth \
+            --config.dmg.title="Snipe Desktop 0.2.0 NoAuth x64" \
             --config.mac.artifactName="Snipe-Desktop-\${version}-NoAuth-\${arch}.\${ext}"
 
           cp /tmp/licenseManager.orig.js auth/licenseManager.js
