@@ -32,8 +32,15 @@ function targetSubline(t){
   const pidPart = `<span class="pill-chip pill-pid" title="Product ID">PID ${escapeHtml(t.productId||'?')}</span>`;
   const lidPart = t.listingId ? `<span class="pill-chip pill-lid" title="Listing ID">LID ${escapeHtml(t.listingId)}</span>` : '';
   const pricePart = t.maxPrice ? `<span class="pill-chip pill-price" title="Target max price guard">Max ₹${Number(t.maxPrice).toLocaleString('en-IN')}</span>` : '<span class="pill-chip pill-price global" title="Uses global fallback price">Global Fallback</span>';
+  const qtyPart = Number(t.quantity) > 0 ? `<span class="pill-chip pill-lid" title="Per-product order quantity">QTY ${Number(t.quantity)}</span>` : '';
+  const maxQtyPart = Number(t.maxQty) > 0 ? `<span class="pill-chip pill-price" title="Bought / Max total quantity cap">MAX ${Number(t.boughtQty)||0}/${Number(t.maxQty)}</span>` : '';
+  const payPart = t.paymentMode ? `<span class="pill-chip pill-acct" title="Per-product payment mode">${escapeHtml(String(t.paymentMode).toUpperCase())}</span>` : '';
+  const pinPart = t.pincode ? `<span class="pill-chip pill-lid" title="Per-product pincode">PIN ${escapeHtml(t.pincode)}</span>` : '';
+  const couponPart = (t.couponCode || t.autoCoupon === true)
+    ? `<span class="pill-chip pill-price" style="border-color:rgba(251,191,36,0.5);color:#fbbf24;" title="Coupon Apply & Buy active">🎟 ${t.couponCode ? escapeHtml(t.couponCode) : 'AUTO COUPON'}</span>`
+    : '';
   const acctPart = `<span class="pill-chip pill-acct">${fanout} acct${fanout===1?'':'s'}</span>`;
-  return `${pidPart} ${lidPart} ${pricePart} ${acctPart}`;
+  return `${pidPart} ${lidPart} ${pricePart} ${qtyPart} ${maxQtyPart} ${payPart} ${pinPart} ${couponPart} ${acctPart}`;
 }
 function renderTargets(){
   const activeCount = state.targets.filter(t => t.active !== false).length;
@@ -72,6 +79,7 @@ function renderTargets(){
               <span class="price-symbol">₹</span>
               <input class="target-maxprice" data-id="${t.id}" type="number" min="0" placeholder="Max ₹" value="${t.maxPrice || ''}">
             </div>
+            <button class="target-cfg-btn secondary" data-id="${t.id}" type="button" title="Per-product config (Qty, Max Qty, Payment, Coupon)" style="padding:5px 8px;font-size:12px;">⚙</button>
             <button class="remove" data-id="${t.id}" title="Remove target">✕</button>
           </div>
         </div>`;
@@ -89,7 +97,7 @@ function renderSettings(){
     flipkartProxy: 'flipkartProxy', pollProxy: 'pollProxy', maxPrice: 'maxPrice'
   };
   for (const [id, key] of Object.entries(map)) $(id).value = state.settings[key] ?? '';
-  for (const id of ['conditionalBuy', 'supercoins', 'gst']) $(id).checked = state.settings[id] === true;
+  for (const id of ['conditionalBuy', 'supercoins', 'gst', 'autoCoupon']) if ($(id)) $(id).checked = state.settings[id] === true;
   for (const id of ['notifyPlaced', 'notifyFailed']) $(id).checked = state.settings[id] !== false;
   if ($('sound')) $('sound').checked = state.settings.sound === true;
   validateFields();
@@ -140,10 +148,117 @@ function drawSparkline(values){const svg=$('latency-spark');if(!svg)return;if(!v
 function renderLanes(){const el=$('lanes');if(!lanes.length){el.innerHTML='';stopLaneTicker();return;}const now=Date.now();el.innerHTML=lanes.map(l=>{const elapsed=l.startedAt?fmtElapsed(now-l.startedAt):'';const kindBadge=l.phase==='error'&&l.errorKind?`<span class="lane-kind" data-kind="${escapeHtml(l.errorKind)}">${escapeHtml(l.errorKind)}</span>`:'';return `<div class="lane" data-phase="${escapeHtml(l.phase)}"><span>${escapeHtml(l.label)}</span><span>${kindBadge}${escapeHtml(l.phase.toUpperCase())}${l.detail?` · ${escapeHtml(l.detail)}`:''}${elapsed?` · ${elapsed}`:''}</span></div>`;}).join('');startLaneTicker();}
 function startLaneTicker(){if(laneTicker)return;const anyRunning=()=>lanes.some(l=>['queued','running','payment','upi'].includes(l.phase));if(!anyRunning())return;laneTicker=setInterval(()=>{if(!anyRunning()){stopLaneTicker();return;}renderLanes();},1000);}
 function stopLaneTicker(){if(laneTicker){clearInterval(laneTicker);laneTicker=null;}}
-async function save(){ state.settings={...state.settings,pincode:$('pincode').value.trim(),paymentMode:$('payment').value,quantity:Number($('quantity').value),pollInterval:Number($('poll').value),parallelism:Number($('parallelism').value),bank:$('bank').value.trim(),vpa:$('vpa').value.trim(),addressId:$('addressId').value.trim(),addressPincode:$('addressPincode').value.trim(),conditionalBuy:$('conditionalBuy').checked,supercoins:$('supercoins').checked,gst:$('gst').checked,telegramToken:$('telegramToken').value.trim(),telegramChatId:$('telegramChatId').value.trim(),notifyPlaced:$('notifyPlaced').checked,notifyFailed:$('notifyFailed').checked,sound:$('sound')?.checked===true,flipkartProxy:$('flipkartProxy')?.value.trim()||'',pollProxy:$('pollProxy')?.value.trim()||'',maxPrice:Number($('maxPrice')?.value)||0}; await window.snipe.saveState(state); validateFields();}
+async function save(){ state.settings={...state.settings,pincode:$('pincode').value.trim(),paymentMode:$('payment').value,quantity:Number($('quantity').value),pollInterval:Number($('poll').value),parallelism:Number($('parallelism').value),bank:$('bank').value.trim(),vpa:$('vpa').value.trim(),addressId:$('addressId').value.trim(),addressPincode:$('addressPincode').value.trim(),conditionalBuy:$('conditionalBuy').checked,supercoins:$('supercoins').checked,gst:$('gst').checked,autoCoupon:$('autoCoupon')?.checked===true,telegramToken:$('telegramToken').value.trim(),telegramChatId:$('telegramChatId').value.trim(),notifyPlaced:$('notifyPlaced').checked,notifyFailed:$('notifyFailed').checked,sound:$('sound')?.checked===true,flipkartProxy:$('flipkartProxy')?.value.trim()||'',pollProxy:$('pollProxy')?.value.trim()||'',maxPrice:Number($('maxPrice')?.value)||0}; await window.snipe.saveState(state); validateFields();}
 $('add').onclick=async()=>{try{const t=productFromUrl($('url').value.trim());state.targets.push(t);$('url').value='';$('error').textContent='';await window.snipe.saveState(state);renderTargets();toast(`Target added: ${t.name}`);}catch(e){$('error').textContent=e.message;}};
 $('url').onkeydown=e=>{if(e.key==='Enter')$('add').click()};
-$('target-list').onclick=async e=>{if(e.target.classList.contains('remove')){state.targets=state.targets.filter(t=>t.id!==e.target.dataset.id);await window.snipe.saveState(state);renderTargets();}};
+
+let editingTargetId = null;
+function triToSelect(val) { return val === true ? 'on' : val === false ? 'off' : 'inherit'; }
+function selectToTri(val) { return val === 'on' ? true : val === 'off' ? false : null; }
+function openTargetConfigModal(targetId) {
+  const t = (state?.targets || []).find(x => x.id === targetId);
+  if (!t || !$('target-config-modal')) return;
+  editingTargetId = targetId;
+  $('tc-title').textContent = `${t.name || t.productId} · PID ${t.productId || ''}`;
+  $('tc-payment').value = t.paymentMode || '';
+  const cards = state.cards || [];
+  $('tc-card').innerHTML = ['<option value="">— Inherit Global Card —</option>', ...cards.map(c =>
+    `<option value="${escapeHtml(c.id)}"${t.cardId === c.id ? ' selected' : ''}>${escapeHtml(c.nickname || 'Card')} · •••• ${escapeHtml(c.lastFour || '')}</option>`
+  )].join('');
+  $('tc-qty').value = t.quantity || '';
+  $('tc-maxqty').value = t.maxQty || '';
+  $('tc-maxprice').value = t.maxPrice || '';
+  $('tc-pincode').value = t.pincode || '';
+  $('tc-bank').value = t.bank || '';
+  $('tc-vpa').value = t.vpa || '';
+  $('tc-addressId').value = t.addressId || '';
+  $('tc-supercoins').value = triToSelect(t.supercoins);
+  $('tc-gst').value = triToSelect(t.gst);
+  $('tc-autocoupon').value = triToSelect(t.autoCoupon);
+  $('tc-couponcode').value = t.couponCode || '';
+  $('tc-bought-label').textContent = `Bought so far: ${Number(t.boughtQty) || 0}${Number(t.maxQty) > 0 ? ` / ${Number(t.maxQty)}` : ''}`;
+  $('target-config-modal').style.display = 'flex';
+}
+function closeTargetConfigModal() {
+  if ($('target-config-modal')) $('target-config-modal').style.display = 'none';
+  editingTargetId = null;
+}
+if ($('tc-close')) $('tc-close').onclick = closeTargetConfigModal;
+if ($('tc-backdrop')) $('tc-backdrop').onclick = closeTargetConfigModal;
+if ($('tc-reset-bought')) {
+  $('tc-reset-bought').onclick = async () => {
+    const t = (state?.targets || []).find(x => x.id === editingTargetId);
+    if (!t) return;
+    t.boughtQty = 0;
+    $('tc-bought-label').textContent = `Bought so far: 0${Number(t.maxQty) > 0 ? ` / ${Number(t.maxQty)}` : ''}`;
+    await window.snipe.saveState(state);
+    renderTargets();
+    toast('Bought counter reset to 0');
+  };
+}
+if ($('tc-clear')) {
+  $('tc-clear').onclick = async () => {
+    const t = (state?.targets || []).find(x => x.id === editingTargetId);
+    if (!t) return;
+    delete t.paymentMode; delete t.cardId; delete t.quantity; delete t.maxQty;
+    delete t.pincode; delete t.bank; delete t.vpa; delete t.addressId;
+    delete t.supercoins; delete t.gst; delete t.autoCoupon; delete t.couponCode;
+    await window.snipe.saveState(state);
+    renderTargets();
+    closeTargetConfigModal();
+    toast(`Reset ${t.name} to global defaults`);
+  };
+}
+if ($('tc-save')) {
+  $('tc-save').onclick = async () => {
+    const t = (state?.targets || []).find(x => x.id === editingTargetId);
+    if (!t) return;
+    const pay = $('tc-payment').value.trim();
+    const cardId = $('tc-card').value.trim();
+    const qty = Number($('tc-qty').value) || 0;
+    const maxQty = Number($('tc-maxqty').value) || 0;
+    const maxPrice = Number($('tc-maxprice').value) || 0;
+    const pin = $('tc-pincode').value.trim();
+    const bank = $('tc-bank').value.trim();
+    const vpa = $('tc-vpa').value.trim();
+    const addrId = $('tc-addressId').value.trim();
+    const sc = selectToTri($('tc-supercoins').value);
+    const gst = selectToTri($('tc-gst').value);
+    const ac = selectToTri($('tc-autocoupon').value);
+    const cc = $('tc-couponcode').value.trim();
+
+    if (pay) t.paymentMode = pay; else delete t.paymentMode;
+    if (cardId) t.cardId = cardId; else delete t.cardId;
+    if (qty > 0) t.quantity = Math.min(10, qty); else delete t.quantity;
+    if (maxQty > 0) t.maxQty = maxQty; else delete t.maxQty;
+    t.maxPrice = maxPrice > 0 ? maxPrice : null;
+    if (/^\d{6}$/.test(pin)) t.pincode = pin; else delete t.pincode;
+    if (bank) t.bank = bank; else delete t.bank;
+    if (vpa) t.vpa = vpa; else delete t.vpa;
+    if (addrId) t.addressId = addrId; else delete t.addressId;
+    if (sc !== null) t.supercoins = sc; else delete t.supercoins;
+    if (gst !== null) t.gst = gst; else delete t.gst;
+    if (ac !== null) t.autoCoupon = ac; else delete t.autoCoupon;
+    if (cc) t.couponCode = cc; else delete t.couponCode;
+
+    await window.snipe.saveState(state);
+    renderTargets();
+    closeTargetConfigModal();
+    toast(`Saved config for ${t.name}`);
+  };
+}
+
+$('target-list').onclick=async e=>{
+  if(e.target.classList.contains('target-cfg-btn')){
+    openTargetConfigModal(e.target.dataset.id);
+    return;
+  }
+  if(e.target.classList.contains('remove')){
+    state.targets=state.targets.filter(t=>t.id!==e.target.dataset.id);
+    await window.snipe.saveState(state);
+    renderTargets();
+  }
+};
 $('target-list').addEventListener('change', async e => {
   if (e.target.classList.contains('target-toggle')) {
     const id = e.target.dataset.id;
@@ -276,7 +391,7 @@ if ($('align-address-btn')) {
     }
   };
 }
-['pincode','payment','quantity','poll','parallelism','bank','vpa','addressId','addressPincode','conditionalBuy','supercoins','gst','telegramToken','telegramChatId','notifyPlaced','notifyFailed','flipkartProxy','pollProxy','maxPrice'].forEach(id=>$(id).addEventListener('change',save));
+['pincode','payment','quantity','poll','parallelism','bank','vpa','addressId','addressPincode','conditionalBuy','supercoins','gst','autoCoupon','telegramToken','telegramChatId','notifyPlaced','notifyFailed','flipkartProxy','pollProxy','maxPrice'].forEach(id=>{if($(id))$(id).addEventListener('change',save);});
 ['pincode','vpa','addressPincode'].forEach(id=>$(id).addEventListener('input',validateFields));
 $('payment').addEventListener('change',updateConditionalFields);
 if($('add-card-btn'))$('add-card-btn').onclick=openCardForm;

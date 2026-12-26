@@ -148,7 +148,7 @@ const stateFile = () => path.join(app.getPath('userData'), 'snipe-state.json');
 
 const defaults = {
   targets: [],
-  settings: { pincode: '', paymentMode: 'off', quantity: 1, pollInterval: 3, parallelism: 2, bank: '', vpa: '', addressId: '', addressPincode: '', conditionalBuy: false, supercoins: false, gst: false, telegramToken: '', telegramChatId: '', notifyPlaced: true, notifyFailed: true, sound: false, imapHost: 'imap.hostinger.com', imapPort: 993, imapUser: '', imapPassword: '', flipkartProxy: '' },
+  settings: { pincode: '', paymentMode: 'off', quantity: 1, pollInterval: 3, parallelism: 2, bank: '', vpa: '', addressId: '', addressPincode: '', conditionalBuy: false, supercoins: false, gst: false, autoCoupon: false, telegramToken: '', telegramChatId: '', notifyPlaced: true, notifyFailed: true, sound: false, imapHost: 'imap.hostinger.com', imapPort: 993, imapUser: '', imapPassword: '', flipkartProxy: '' },
   accounts: [],
   cards: [],
   selectedCardId: null,
@@ -156,6 +156,32 @@ const defaults = {
   orders: [],
   presets: []
 };
+
+function incrementTargetBought(target, qty = 1) {
+  if (!target) return;
+  const state = readState();
+  const idx = (state.targets || []).findIndex(
+    (t) => (target.id && t.id === target.id) || (target.productId && t.productId === target.productId)
+  );
+  if (idx < 0) return;
+  const t = state.targets[idx];
+  const step = Math.max(1, Number(qty) || 1);
+  t.boughtQty = (Number(t.boughtQty) || 0) + step;
+  const maxQ = Number(t.maxQty) || 0;
+  let disarmed = false;
+  if (maxQ > 0 && t.boughtQty >= maxQ && t.active !== false) {
+    t.active = false;
+    disarmed = true;
+  }
+  writeState(state);
+  cloudSync.recordLocalStateSaved(state);
+  mainWindow?.webContents.send('snipe:state-synced', state);
+  if (disarmed) {
+    const msg = `🎯 Max Qty reached (${t.boughtQty}/${maxQ}) for ${t.name} · auto-disarmed`;
+    emit({ kind: 'ok', text: msg });
+    telegramAlert(msg, 'placed');
+  }
+}
 
 function recordOrder({ orderRef, target, accountName, grandTotal }) {
   const state = readState();
@@ -1218,27 +1244,62 @@ function openTarget(target) {
   emit({ kind: 'action', text: `Opened ${target.name} in lane ${target.lane}` });
 }
 
-function checkoutConfig(config = {}) {
+function effectiveTargetConfig(target = null, config = {}) {
+  const t = target || {};
+  const paymentMode = (typeof t.paymentMode === 'string' && t.paymentMode.trim()) ? t.paymentMode.trim() : (config.paymentMode || 'off');
+  const quantity = (Number(t.quantity) > 0) ? Math.max(1, Math.min(10, Number(t.quantity))) : Math.max(1, Number(config.quantity) || 1);
+  const pincode = (typeof t.pincode === 'string' && /^\d{6}$/.test(t.pincode.trim())) ? t.pincode.trim() : (config.pincode || '');
+  const bank = (typeof t.bank === 'string' && t.bank.trim()) ? t.bank.trim() : (config.bank || '');
+  const vpa = (typeof t.vpa === 'string' && t.vpa.trim()) ? t.vpa.trim() : (config.vpa || '');
+  const addressId = (typeof t.addressId === 'string' && t.addressId.trim()) ? t.addressId.trim() : (config.addressId || '');
+  const maxPrice = Number(t.maxPrice) || Number(config.maxPrice) || 0;
+  const supercoins = typeof t.supercoins === 'boolean' ? t.supercoins : !!config.supercoins;
+  const gst = typeof t.gst === 'boolean' ? t.gst : !!config.gst;
+  const autoCoupon = typeof t.autoCoupon === 'boolean' ? t.autoCoupon : !!config.autoCoupon;
+  const couponCode = String(t.couponCode || '').trim();
+  const cardId = (typeof t.cardId === 'string' && t.cardId.trim()) ? t.cardId.trim() : null;
+  return {
+    ...config,
+    paymentMode,
+    quantity,
+    pincode,
+    bank,
+    vpa,
+    addressId,
+    maxPrice,
+    supercoins,
+    gst,
+    autoCoupon,
+    couponCode,
+    cardId,
+  };
+}
+
+function checkoutConfig(config = {}, target = null) {
+  const eff = effectiveTargetConfig(target, config);
   const out = {
-    pmode: config.paymentMode || 'off',
-    pincode: config.pincode || '',
-    qty: Math.max(1, Number(config.quantity) || 1),
-    poll_interval: Number(config.pollInterval) || 3,
-    bank: config.bank || '',
-    vpa: config.vpa || '',
-    addressId: config.addressId || '',
-    addressPincode: config.addressPincode || '',
-    conditional_buy: !!config.conditionalBuy,
-    supercoins_apply: !!config.supercoins,
-    GST_apply: !!config.gst,
-    affid: config.affiliateId || 'growthte',
-    affExtParam2: config.affiliateExtParam || '1215048',
-    deferUpi: config.paymentMode === 'upi',
-    maxPrice: Number(config.maxPrice) || 0,
+    pmode: eff.paymentMode || 'off',
+    pincode: eff.pincode || '',
+    qty: Math.max(1, Number(eff.quantity) || 1),
+    poll_interval: Number(eff.pollInterval) || 3,
+    bank: eff.bank || '',
+    vpa: eff.vpa || '',
+    addressId: eff.addressId || '',
+    addressPincode: eff.addressPincode || eff.pincode || '',
+    conditional_buy: !!eff.conditionalBuy,
+    supercoins_apply: !!eff.supercoins,
+    GST_apply: !!eff.gst,
+    autoCoupon: !!eff.autoCoupon,
+    couponCode: eff.couponCode || '',
+    affid: eff.affiliateId || 'growthte',
+    affExtParam2: eff.affiliateExtParam || '1215048',
+    deferUpi: eff.paymentMode === 'upi',
+    maxPrice: Number(eff.maxPrice) || 0,
   };
   if (out.pmode === 'creditcard') {
     const state = readState();
-    const card = (state.cards || []).find((c) => c.id === state.selectedCardId);
+    const wantCardId = eff.cardId || state.selectedCardId;
+    const card = (state.cards || []).find((c) => c.id === wantCardId);
     if (card && card.number && card.expiry && card.cvv) {
       out.card = { number: card.number, expiry: card.expiry, cvv: card.cvv };
     }
@@ -1285,6 +1346,7 @@ async function pollUpiCompletion(paymentTarget, pending, account) {
       emit({ kind: 'ok', text: msg });
       telegramAlert(`UPI order placed\n${paymentTarget.name}${result.orderRef ? `\nOrder: ${result.orderRef}` : ''}`, 'placed');
       recordOrder({ orderRef: result.orderRef, target: paymentTarget, accountName: account?.name || 'browser', grandTotal: null });
+      incrementTargetBought(paymentTarget, paymentTarget._orderQty || 1);
     } else {
       const reason = result?.reason || 'UPI payment did not complete';
       pushUpiStatus(paymentTarget, { kind: 'failed', reason });
@@ -1331,9 +1393,24 @@ async function runParallelCheckout(targets, config) {
   // every job prevents parallel targets from observing a session mutation made
   // by another checkout attempt.
   const sessionCookies = accounts.length ? null : await browserCookies();
+  // Per-target maxQty budget tracker (prevents over-buying across parallel accounts)
+  const targetBudgets = new Map();
+  const eligibleTargets = targets.filter((t) => {
+    const maxQ = Number(t.maxQty) || 0;
+    const bought = Number(t.boughtQty) || 0;
+    if (maxQ > 0 && bought >= maxQ) {
+      emit({ kind: 'info', text: `Skipped ${t.name} · maxQty already reached (${bought}/${maxQ})` });
+      return false;
+    }
+    if (maxQ > 0) {
+      targetBudgets.set(t.productId || t.id, { remaining: maxQ - bought, reserved: 0, maxQty: maxQ });
+    }
+    return true;
+  });
+
   const jobs = accounts.length
-    ? targets.flatMap((target) => accounts.map((account) => ({ target, account })))
-    : targets.map((target) => ({
+    ? eligibleTargets.flatMap((target) => accounts.map((account) => ({ target, account })))
+    : eligibleTargets.map((target) => ({
         target,
         account: { id: `browser-${target.id}`, name: 'current session', cookies: [...sessionCookies] },
       }));
@@ -1374,47 +1451,63 @@ async function runParallelCheckout(targets, config) {
     while (cursor < jobs.length) {
       const job = jobs[cursor++];
       const label = job.account ? `${job.target.name} · ${job.account.name}` : job.target.name;
+      const coCfg = checkoutConfig(config, job.target);
+      const tKey = job.target.productId || job.target.id;
+      const budget = targetBudgets.get(tKey);
+      let reservedUnits = 0;
+      if (budget) {
+        if (budget.remaining - budget.reserved <= 0) {
+          updateLane(job.jobId, { phase: 'done', detail: `maxQty cap (${budget.maxQty})` });
+          continue;
+        }
+        reservedUnits = Math.min(coCfg.qty, budget.remaining - budget.reserved);
+        coCfg.qty = Math.max(1, reservedUnits);
+        budget.reserved += reservedUnits;
+      }
       const laneJitterMs = 40 + Math.floor(Math.random() * 81);
       await delay(laneJitterMs);
-      updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · DC=${job.startDc}` });
-      emit({ kind: 'action', text: `Lane ${lane} starting ${label} · DC=${job.startDc} · jitter=${laneJitterMs}ms` });
+      const couponTag = (coCfg.autoCoupon || coCfg.couponCode) ? ' · 🎟coupon' : '';
+      updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · ${coCfg.pmode}×${coCfg.qty}${couponTag}` });
+      emit({ kind: 'action', text: `Lane ${lane} starting ${label} · ${coCfg.pmode} qty=${coCfg.qty}${couponTag} · DC=${job.startDc}` });
+      let orderConfirmedOrPending = false;
       try {
         emit({ kind: 'action', text: `Checkout flow started · ${label}` });
-        const result = await runCheckout(job.target, checkoutConfig(config), job.account, { startDc: job.startDc, hotDrop: !!config.hotDrop });
+        const result = await runCheckout(job.target, coCfg, job.account, { startDc: job.startDc, hotDrop: !!config.hotDrop });
         if (result?.openTab?.target) {
-          // Key on productId (stable) so the persist:snipe-payment-* partition
-          // is reused for the same product/account instead of leaking one on
-          // every import (target.id can be regenerated during import).
-          const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [] };
+          orderConfirmedOrPending = true;
+          const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [], _orderQty: coCfg.qty };
           paymentReadyProducts.add(job.target.productId);
           openPaymentWindow(paymentTarget, result.openTab.target);
           updateLane(job.jobId, { phase: 'payment', detail: 'manual page opened' });
         } else if (result?.upiPending) {
-          const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [] };
+          orderConfirmedOrPending = true;
+          const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [], _orderQty: coCfg.qty };
           paymentReadyProducts.add(job.target.productId);
           const paymentUrl = `https://www.flipkart.com/payments?isRevampedDesktopView=true&token=${encodeURIComponent(result.upiPending.token || '')}`;
           openPaymentWindow(paymentTarget, paymentUrl, result.upiPending);
           openUpiWindow(paymentTarget, result.upiPending);
           emit({ kind: 'action', text: `Flipkart payment page and dedicated UPI QR opened for ${label}` });
           updateLane(job.jobId, { phase: 'upi', detail: 'QR delivered' });
-          // Poll the UPI transaction so the small QR window reflects
-          // success/failure and closes on payment confirmation. Fire and
-          // forget — the worker moves on to the next lane.
           pollUpiCompletion(paymentTarget, result.upiPending, job.account)
             .then(() => updateLane(job.jobId, { phase: 'done', detail: 'UPI paid' }))
             .catch((err) => updateLane(job.jobId, { phase: 'error', detail: err.message }));
         }
         if (result?.headless) {
+          orderConfirmedOrPending = true;
+          if (budget) {
+            budget.remaining = Math.max(0, budget.remaining - reservedUnits);
+            budget.reserved = Math.max(0, budget.reserved - reservedUnits);
+          }
+          incrementTargetBought(job.target, coCfg.qty);
           paymentReadyProducts.add(job.target.productId);
+          const couponLine = result.appliedCoupons?.length ? `\nCoupons: ${result.appliedCoupons.join(', ')}` : '';
           const text = result.orderRef
-            ? `Order confirmed\n${label}\nOrder: ${result.orderRef}`
+            ? `Order confirmed\n${label}\nOrder: ${result.orderRef}${couponLine}`
             : `Order submitted and confirmed\n${label}\nOrder ID unavailable in response; verify in Flipkart Orders`;
           emit({ kind: 'ok', text: text.replace(/\n/g, ' · ') });
-          // Per-account Telegram: includes account name and order ref so you
-          // know exactly which account placed the order during a 40-lane fanout.
           const tgText = result.orderRef
-            ? `✅ ORDER PLACED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\nOrder: ${result.orderRef}\nAmount: ₹${result.grandTotal ?? '?'}`
-            : `✅ ORDER SUBMITTED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\n(Order ID unavailable — check Flipkart Orders)`;
+            ? `✅ ORDER PLACED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name} (×${coCfg.qty})\nOrder: ${result.orderRef}\nAmount: ₹${result.grandTotal ?? '?'}${couponLine}`
+            : `✅ ORDER SUBMITTED\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name} (×${coCfg.qty})\n(Order ID unavailable — check Flipkart Orders)`;
           telegramAlert(tgText, 'placed');
           updateLane(job.jobId, { phase: 'done', detail: result.orderRef || 'placed' });
           recordOrder({ orderRef: result.orderRef, target: job.target, accountName: job.account?.name, grandTotal: result.grandTotal });
@@ -1424,6 +1517,9 @@ async function runParallelCheckout(targets, config) {
           updateLane(job.jobId, { phase: 'done', detail: 'ready' });
         }
       } catch (error) {
+        if (budget && !orderConfirmedOrPending) {
+          budget.reserved = Math.max(0, budget.reserved - reservedUnits);
+        }
         const reason = error?.message || String(error);
         const errorKind = classifyCheckoutError(reason);
         emit({ kind: 'err', text: `Failed: ${label} · [${errorKind}] ${reason}` });
@@ -1513,7 +1609,12 @@ async function runTrackingLoop(targets, config, runId) {
       // Reload the watchlist every cycle so targets added while engaged are
       // included without stopping/restarting the tracker.
       const liveState = readState();
-      const liveTargets = (liveState.targets || []).filter((t) => t.active !== false);
+      const liveTargets = (liveState.targets || []).filter((t) => {
+        if (t.active === false) return false;
+        const maxQ = Number(t.maxQty) || 0;
+        if (maxQ > 0 && (Number(t.boughtQty) || 0) >= maxQ) return false;
+        return true;
+      });
       const liveConfig = { ...config, ...liveState.settings };
       const targetKey = (items) => items.map((item) => item.productId || item.id).join('|');
       if (targetKey(liveTargets) !== targetKey(targets)) {
@@ -1521,14 +1622,21 @@ async function runTrackingLoop(targets, config, runId) {
         emit({ kind: 'info', text: `Watchlist updated · ${targets.length} active target${targets.length === 1 ? '' : 's'}` });
       }
       const livePincode = String(liveConfig.pincode || '').trim();
-      if (!/^\d{6}$/.test(livePincode)) {
-        emit({ kind: 'warn', text: 'API poll skipped · enter a valid 6-digit delivery pincode' });
-        await delay(1000);
-        continue;
+      const byPincode = new Map();
+      for (const t of targets) {
+        const pin = (typeof t.pincode === 'string' && /^\d{6}$/.test(t.pincode.trim())) ? t.pincode.trim() : livePincode;
+        if (!/^\d{6}$/.test(pin)) continue;
+        if (!byPincode.has(pin)) byPincode.set(pin, []);
+        byPincode.get(pin).push(t);
       }
       if (!targets.length) {
         emit({ kind: 'warn', text: 'API poll idle · no active targets selected' });
         await delay(2000);
+        continue;
+      }
+      if (!byPincode.size) {
+        emit({ kind: 'warn', text: 'API poll skipped · enter a valid 6-digit delivery pincode' });
+        await delay(1000);
         continue;
       }
       const cooldownMs = overloadRemainingMs();
@@ -1537,7 +1645,11 @@ async function runTrackingLoop(targets, config, runId) {
         await delay(Math.min(cooldownMs, 5000));
         continue;
       }
-      const available = await pollServiceability(targets, livePincode);
+      const available = [];
+      for (const [pin, group] of byPincode.entries()) {
+        const found = await pollServiceability(group, pin);
+        if (Array.isArray(found) && found.length) available.push(...found);
+      }
       clearPollFailure();
       const hits = available.filter((target) => !checkoutInFlight.has(target.productId)
         && !paymentReadyProducts.has(target.productId));

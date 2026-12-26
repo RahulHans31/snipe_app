@@ -17,7 +17,7 @@ try {
 }
 
 const API_BASE = process.env.SNIPE_SAAS_API_URL || 'https://api.rknl.in/v2';
-const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000; // 60 minutes
 
 // Embedded ECDSA P-256 (ES256) Public Key from api.rknl.in/v2
 const EMBEDDED_ES256_PUBLIC_KEY_PEM =
@@ -88,6 +88,7 @@ class LicenseManager {
     this._onRevoked = null;
     this._userDataPath = null;
     this._deviceIdOverride = null;
+    this._refreshInFlight = null;
   }
 
   configureForTest({ userDataPath, deviceId }) {
@@ -226,6 +227,14 @@ class LicenseManager {
   }
 
   async refreshSession(force = false) {
+    if (this._refreshInFlight) return this._refreshInFlight;
+    this._refreshInFlight = this._doRefreshSession(force).finally(() => {
+      this._refreshInFlight = null;
+    });
+    return this._refreshInFlight;
+  }
+
+  async _doRefreshSession(force = false) {
     const sess = this._loadSession();
     if (!sess || !sess.refreshToken) return { ok: false, reason: 'NO_SESSION' };
 
@@ -246,7 +255,7 @@ class LicenseManager {
           this._saveSession({
             ...sess,
             accessToken: res.data.access_token,
-            refreshToken: res.data.refresh_token,
+            refreshToken: res.data.refresh_token || sess.refreshToken,
             entitlementToken: res.data.entitlement_token,
             syncSalt: res.data.sync_salt || sess.syncSalt || '',
             lastSyncedAt: nowSec,
@@ -256,17 +265,22 @@ class LicenseManager {
         }
       } else if (res.status === 401 || res.status === 403) {
         this._clearSession();
-        return { ok: false, reason: res.data?.error || 'SESSION_REVOKED' };
+        return { ok: false, reason: res.data?.error || 'SESSION_REVOKED', revoked: true };
+      } else if (res.status === 0) {
+        // Offline / waking from sleep — never wipe stored refreshToken on transient network drop!
+        if (currentEnt) {
+          this._applyVerifiedEntitlement(currentEnt);
+          return { ok: true, user: this._user, offlineGrace: true };
+        }
+        return { ok: false, reason: 'NETWORK_OFFLINE', transient: true };
       }
     }
 
-    // Offline fallback within 72-hour cryptographic ES256 grace period
     if (currentEnt) {
       this._applyVerifiedEntitlement(currentEnt);
       return { ok: true, user: this._user, offlineGrace: true };
     }
 
-    this._clearSession();
     return { ok: false, reason: 'ENTITLEMENT_EXPIRED' };
   }
 
@@ -450,7 +464,7 @@ class LicenseManager {
     this._heartbeatTimer = setInterval(async () => {
       if (!this._session?.refreshToken) return;
       const res = await this.refreshSession(true);
-      if (!res.ok) {
+      if (!res.ok && res.revoked) {
         this._stopHeartbeat();
         if (typeof this._onRevoked === 'function') {
           this._onRevoked(res.reason || 'Session expired or revoked by server.');

@@ -157,6 +157,7 @@
             <label><input id="conditionalBuy" type="checkbox"> Conditional buy</label>
             <label><input id="supercoins" type="checkbox"> Supercoins</label>
             <label><input id="gst" type="checkbox"> GST invoice</label>
+            <label title="Automatically discover, claim and apply product coupons before checkout"><input id="autoCoupon" type="checkbox"> 🎟 Auto-apply coupons</label>
           </div>
           <label>POLL PROXY <span class="hint" style="font-size:10px;letter-spacing:0">(residential · for 529 prevention · polling only)</span>
             <div style="display:flex;gap:8px;align-items:center;margin-top:4px">
@@ -474,6 +475,114 @@
       <div class="gate-footer">
         <span>Need support or renewal? WhatsApp: <strong class="gate-contact">+91 91386 01433</strong></span>
         <div style="margin-top: 4px;"><a href="https://rknl.in/snipe" target="_blank" class="gate-link">Visit Snipe Web & Documentation ↗</a></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PER-PRODUCT CONFIGURATION MODAL -->
+  <div id="target-config-modal" class="account-modal" style="display: none;">
+    <div class="account-modal-backdrop" id="tc-backdrop"></div>
+    <div class="account-dialog" style="max-width: 560px; width: 94%;">
+      <div class="account-header">
+        <div>
+          <h3 style="margin:0;">PER-PRODUCT CONFIG</h3>
+          <div id="tc-title" style="font-size:11px;color:#9ca3af;margin-top:2px;font-family:var(--mono);"></div>
+        </div>
+        <button id="tc-close" class="modal-close-btn">&times;</button>
+      </div>
+      <div class="account-body" style="gap: 10px; max-height: 75vh; overflow-y: auto;">
+        <div class="two">
+          <label>PAYMENT METHOD OVERRIDE
+            <select id="tc-payment">
+              <option value="">— Inherit Global —</option>
+              <option value="off">MANUAL</option>
+              <option value="cod">COD</option>
+              <option value="upi">UPI</option>
+              <option value="netbank">NETBANK</option>
+              <option value="creditcard">CARD</option>
+              <option value="emi">EMI</option>
+            </select>
+          </label>
+          <label>SAVED CARD (IF CARD)
+            <select id="tc-card">
+              <option value="">— Inherit Global Card —</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="two">
+          <label>QTY PER ORDER <span class="hint" style="font-size:10px">(blank = global)</span>
+            <input id="tc-qty" type="number" min="1" max="10" placeholder="Global">
+          </label>
+          <label>MAX TOTAL QTY <span class="hint" style="font-size:10px">(0 = unlimited · auto-disarms)</span>
+            <input id="tc-maxqty" type="number" min="0" max="500" placeholder="0 (unlimited)">
+          </label>
+        </div>
+
+        <div class="two">
+          <label>MAX PRICE GUARD (₹) <span class="hint" style="font-size:10px">(0 = global)</span>
+            <input id="tc-maxprice" type="number" min="0" placeholder="0">
+          </label>
+          <label>PINCODE OVERRIDE <span class="hint" style="font-size:10px">(6 digits · blank = global)</span>
+            <input id="tc-pincode" inputmode="numeric" maxlength="6" placeholder="Global">
+          </label>
+        </div>
+
+        <div class="two">
+          <label>BANK CODE OVERRIDE
+            <input id="tc-bank" placeholder="Global (e.g. HDFC)">
+          </label>
+          <label>UPI VPA OVERRIDE
+            <input id="tc-vpa" placeholder="Global (e.g. name@bank)">
+          </label>
+        </div>
+
+        <label>ADDRESS ID OVERRIDE <span class="hint" style="font-size:10px">(blank = global)</span>
+          <input id="tc-addressId" placeholder="Global (e.g. CNTCT...)">
+        </label>
+
+        <div class="two">
+          <label>SUPERCOINS
+            <select id="tc-supercoins">
+              <option value="inherit">Inherit Global</option>
+              <option value="on">Force ON</option>
+              <option value="off">Force OFF</option>
+            </select>
+          </label>
+          <label>GST INVOICE
+            <select id="tc-gst">
+              <option value="inherit">Inherit Global</option>
+              <option value="on">Force ON</option>
+              <option value="off">Force OFF</option>
+            </select>
+          </label>
+        </div>
+
+        <div style="border-top: 1px solid rgba(255,255,255,0.08); padding-top: 10px; margin-top: 2px;">
+          <div style="font-family:var(--mono);font-size:10.5px;color:#fbbf24;font-weight:700;margin-bottom:8px;letter-spacing:0.8px;">🎟 COUPON APPLY &amp; BUY</div>
+          <div class="two">
+            <label>AUTO-APPLY COUPONS
+              <select id="tc-autocoupon">
+                <option value="inherit">Inherit Global</option>
+                <option value="on">ON (Auto-Claim &amp; Buy)</option>
+                <option value="off">OFF</option>
+              </select>
+            </label>
+            <label>COUPON CODE(S) <span class="hint" style="font-size:10px">(optional)</span>
+              <input id="tc-couponcode" placeholder="e.g. SAVE500" spellcheck="false">
+            </label>
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);font-family:var(--mono);font-size:11px;">
+          <span id="tc-bought-label">Bought so far: 0</span>
+          <button id="tc-reset-bought" type="button" class="secondary" style="padding:4px 10px;font-size:10px;">RESET BOUGHT</button>
+        </div>
+
+        <div class="account-actions" style="justify-content:space-between;">
+          <button id="tc-clear" type="button" class="secondary">RESET TO GLOBAL</button>
+          <button id="tc-save" type="button" class="primary">SAVE PRODUCT CONFIG</button>
+        </div>
       </div>
     </div>
   </div>

@@ -2,6 +2,11 @@ import { MSG, DC_POOL } from './schema.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36';
 const X_UA_DESKTOP = UA + ' FKUA/website/42/website/Desktop';
+const UA_MOBILE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
+const X_UA_MOBILE = UA_MOBILE + ' FKUA/msite/0.0.3/msite/Mobile';
+
+const _claimedCouponCache = new Map(); // `${accountId}:${code}` -> ts
+const COUPON_CACHE_TTL_MS = 15 * 60_000;
 
 function delay(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
@@ -393,6 +398,297 @@ async function applySupercoins(ctx, cartRefID) {
   await fkRomeFetch(ctx, '/api/5/checkout', { method: 'PUT', body });
 }
 
+// ─── Coupon Discovery, Claim & Apply ───────────────────────────
+
+function extractCouponHints(root) {
+  const codes = new Set();
+  const actions = [];
+  const seenActionKeys = new Set();
+
+  const walk = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 14) return;
+    if (Array.isArray(node)) {
+      for (const el of node) walk(el, depth + 1);
+      return;
+    }
+
+    // Direct couponCode field (skip already-applied or empty values)
+    if (typeof node.couponCode === 'string') {
+      const c = node.couponCode.trim();
+      if (c.length >= 3 && c.length <= 40 && /^[A-Z0-9_-]+$/i.test(c) && node.applied !== true && node.claimed !== true) {
+        codes.add(c);
+      }
+    }
+
+    // Flipkart actionRequestContext for claiming/applying coupons on product or checkout page
+    const arc = node.actionRequestContext;
+    if (arc && typeof arc === 'object' && typeof arc.type === 'string') {
+      const t = arc.type.toUpperCase();
+      if (t.includes('COUPON') || t === 'CLAIM_OFFER') {
+        if (typeof arc.couponCode === 'string' && arc.couponCode.trim()) {
+          codes.add(arc.couponCode.trim());
+        }
+        const key = JSON.stringify(arc);
+        if (!seenActionKeys.has(key)) {
+          seenActionKeys.add(key);
+          actions.push(arc);
+        }
+      }
+    }
+
+    // Check widget action.params.actionRequestContext pattern
+    if (node.params && typeof node.params === 'object') {
+      if (typeof node.params.couponCode === 'string' && node.params.couponCode.trim()) {
+        const c = node.params.couponCode.trim();
+        if (c.length >= 3 && c.length <= 40 && /^[A-Z0-9_-]+$/i.test(c)) codes.add(c);
+      }
+    }
+
+    for (const v of Object.values(node)) {
+      if (v && typeof v === 'object') walk(v, depth + 1);
+    }
+  };
+
+  walk(root, 0);
+  return { codes: [...codes], actions };
+}
+
+export async function claimCouponCode(ctx, couponCode) {
+  const code = String(couponCode || '').trim();
+  if (!code) return { ok: false, code, message: 'Empty coupon code' };
+
+  const cacheKey = `${ctx.accountId || 'browser'}:${code.toUpperCase()}`;
+  const cachedAt = _claimedCouponCache.get(cacheKey);
+  if (cachedAt && (Date.now() - cachedAt) < COUPON_CACHE_TTL_MS) {
+    return { ok: true, code, cached: true, message: 'Already claimed' };
+  }
+
+  const body = JSON.stringify({
+    actionRequestContext: {
+      type: 'CLAIM_COUPON',
+      couponCode: code,
+    },
+  });
+
+  try {
+    const { res, data } = await fkRomeFetch(ctx, '/api/1/action/view', {
+      method: 'POST',
+      body,
+      headers: {
+        'flipkart_secure': 'true',
+        'User-Agent': UA_MOBILE,
+        'X-User-Agent': X_UA_MOBILE,
+      },
+    });
+    const rsp = data?.RESPONSE || data || {};
+    const errMsg = rsp?.error || rsp?.errorMessage || data?.ERROR_MESSAGE || '';
+    if (res.status === 200 && !errMsg) {
+      _claimedCouponCache.set(cacheKey, Date.now());
+      return { ok: true, code, message: 'Coupon claimed' };
+    }
+    // "Already claimed / applied" is still a success for checkout
+    if (/already\s+(claimed|applied|availed|redeemed)/i.test(String(errMsg))) {
+      _claimedCouponCache.set(cacheKey, Date.now());
+      return { ok: true, code, alreadyClaimed: true, message: String(errMsg) };
+    }
+    return { ok: false, code, message: String(errMsg || `HTTP ${res.status}`) };
+  } catch (e) {
+    return { ok: false, code, message: e.message };
+  }
+}
+
+async function runRawCouponAction(ctx, actionRequestContext) {
+  try {
+    const { res, data } = await fkRomeFetch(ctx, '/api/1/action/view', {
+      method: 'POST',
+      body: JSON.stringify({ actionRequestContext }),
+      headers: {
+        'flipkart_secure': 'true',
+        'User-Agent': UA_MOBILE,
+        'X-User-Agent': X_UA_MOBILE,
+      },
+    });
+    const rsp = data?.RESPONSE || data || {};
+    const errMsg = rsp?.error || rsp?.errorMessage || data?.ERROR_MESSAGE || '';
+    return { ok: res.status === 200 && !errMsg, message: String(errMsg || 'OK') };
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+}
+
+export function extractNepCouponOffers(pdpData) {
+  const results = [];
+  const slots = pdpData?.RESPONSE?.slots || [];
+  for (const slot of slots) {
+    const wd = slot?.widget?.data;
+    if (!wd || typeof wd !== 'object' || typeof wd.nepContext !== 'string' || !wd.nepContext) continue;
+    const nepContext = wd.nepContext;
+    const seen = new Set();
+
+    const walk = (node, depth = 0) => {
+      if (!node || typeof node !== 'object' || depth > 14) return;
+      if (Array.isArray(node)) {
+        for (const el of node) walk(el, depth + 1);
+        return;
+      }
+      if (node.offerType === 'USER_COUPON_SELECTION') {
+        const alreadyApplied = node.applied === true || node.selected === true;
+        const label = node.discountedPriceText || node.offerTitle || 'Product Coupon';
+        const findAction = (x, d = 0) => {
+          if (!x || typeof x !== 'object' || d > 10) return null;
+          if (x.type === 'NEP_OFFER' && x.params && x.params.userSelectionContext) return x.params;
+          for (const v of Object.values(x)) {
+            if (v && typeof v === 'object') {
+              const found = findAction(v, d + 1);
+              if (found) return found;
+            }
+          }
+          return null;
+        };
+        const params = findAction(node, 0);
+        if (params && !seen.has(params.userSelectionContext)) {
+          seen.add(params.userSelectionContext);
+          results.push({ nepContext, params, alreadyApplied, label });
+        }
+      }
+      for (const v of Object.values(node)) {
+        if (v && typeof v === 'object') walk(v, depth + 1);
+      }
+    };
+    walk(wd, 0);
+  }
+  return results;
+}
+
+export async function applyNepOfferCoupon(ctx, nepOffer) {
+  const { nepContext, params, label } = nepOffer;
+  const cacheKey = `${ctx.accountId || 'browser'}:NEP:${params.listingId}:${params.userSelectionContext}`;
+  const cachedAt = _claimedCouponCache.get(cacheKey);
+  if (cachedAt && (Date.now() - cachedAt) < COUPON_CACHE_TTL_MS) {
+    return { ok: true, label, cached: true };
+  }
+  const body = JSON.stringify({
+    pageUri: params.productPageUrl || '',
+    actionRequestContext: {
+      type: 'NEP_OFFER',
+      productPageUrl: params.productPageUrl || '',
+      productId: params.productId || '',
+      listingId: params.listingId || '',
+      marketPlace: params.marketPlace || 'FLIPKART',
+      userSelectionContext: params.userSelectionContext,
+      nepContext,
+    },
+  });
+  try {
+    const { res, data } = await fkRomeFetch(ctx, '/api/1/action/view', {
+      method: 'POST',
+      body,
+      headers: { 'flipkart_secure': 'true' },
+    });
+    const ok = res.status === 200 && data?.RESPONSE?.actionSuccess === true;
+    if (ok) {
+      _claimedCouponCache.set(cacheKey, Date.now());
+      return { ok: true, label, message: 'Applied' };
+    }
+    return { ok: false, label, message: data?.RESPONSE?.errorMessage || data?.ERROR_MESSAGE || `HTTP ${res.status}` };
+  } catch (e) {
+    return { ok: false, label, message: e.message };
+  }
+}
+
+export async function discoverAndClaimProductCoupons(ctx, productUrl, pincode = '', explicitCodes = '') {
+  const applied = [];
+  const manualCodes = String(explicitCodes || '')
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // 1. Claim any explicitly configured text coupon codes first
+  for (const code of manualCodes) {
+    const r = await claimCouponCode(ctx, code);
+    console.log(`[Snipe/coupon:${ctx.name}] claim explicit ${code} ->`, r.ok, r.message);
+    if (r.ok) {
+      applied.push(code);
+      if (!r.cached) logToPopup(`[${ctx.name}] 🎟 Coupon claimed: ${code}`, 'ok');
+    } else {
+      logToPopup(`[${ctx.name}] 🎟 Coupon ${code}: ${r.message}`, 'warn');
+    }
+  }
+
+  // 2. Discover & apply Flipkart product-page ATLAS_NEP_V2 coupons (USER_COUPON_SELECTION -> NEP_OFFER + nepContext)
+  if (productUrl) {
+    try {
+      const pageUri = (() => {
+        try {
+          const u = new URL(productUrl);
+          return u.pathname + u.search;
+        } catch {
+          return productUrl;
+        }
+      })();
+      const body = JSON.stringify({
+        pageUri,
+        pageContext: { trackingContext: { context: { eVar61: 'direct_product' } } },
+        locationContext: { pincode: pincode || null, changed: false },
+      });
+      const { res, data } = await fkRomeFetch(ctx, '/api/4/page/fetch?cacheFirst=false', {
+        method: 'POST',
+        body,
+      });
+      if (res.status === 200 && data) {
+        // 2a. Primary: Modern Flipkart ATLAS_NEP_V2 product coupons (e.g. "Save ₹2,000 extra")
+        const nepCoupons = extractNepCouponOffers(data);
+        for (const nep of nepCoupons) {
+          if (nep.alreadyApplied) {
+            applied.push(nep.label || 'Product Coupon');
+            continue;
+          }
+          const r = await applyNepOfferCoupon(ctx, nep);
+          console.log(`[Snipe/coupon:${ctx.name}] NEP_OFFER apply (${nep.label}) ->`, r.ok, r.message);
+          if (r.ok) {
+            applied.push(nep.label || 'Product Coupon');
+            if (!r.cached) logToPopup(`[${ctx.name}] 🎟 Product coupon applied: ${nep.label}`, 'ok');
+          } else {
+            logToPopup(`[${ctx.name}] 🎟 Coupon (${nep.label}): ${r.message}`, 'warn');
+          }
+        }
+
+        // 2b. Legacy/text coupon codes embedded on PDP
+        const hints = extractCouponHints(data);
+        for (const code of hints.codes.slice(0, 5)) {
+          if (manualCodes.some((m) => m.toUpperCase() === code.toUpperCase())) continue;
+          const r = await claimCouponCode(ctx, code);
+          if (r.ok) {
+            applied.push(code);
+            if (!r.cached) logToPopup(`[${ctx.name}] 🎟 Auto-claimed coupon: ${code}`, 'ok');
+          }
+        }
+      }
+    } catch (e) {
+      console.warn(`[Snipe/coupon:${ctx.name}] product coupon scan failed:`, e.message);
+    }
+  }
+
+  // 3. Fallback: check account reward coupons (/api/3/coupon/list) if none found on PDP
+  if (applied.length === 0) {
+    try {
+      const { res, data } = await fkRomeFetch(ctx, '/api/3/coupon/list?_format=json', { method: 'GET' });
+      const list = data?.RESPONSE?.coupons || [];
+      if (res.status === 200 && Array.isArray(list)) {
+        for (const c of list.filter((x) => x?.applicable && x?.couponCode).slice(0, 3)) {
+          const r = await claimCouponCode(ctx, c.couponCode);
+          if (r.ok) {
+            applied.push(c.couponCode);
+            if (!r.cached) logToPopup(`[${ctx.name}] 🎟 Applied reward coupon: ${c.couponCode}`, 'ok');
+          }
+        }
+      }
+    } catch {}
+  }
+
+  return [...new Set(applied)];
+}
+
 async function initiateCheckout(ctx, lst, qty, cfg) {
   const body = JSON.stringify({
     cartRequest: { cartContext: { [lst]: { quantity: qty, payWithEMISelected: false } } },
@@ -553,7 +849,7 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
         try { await applySupercoins(ctx, cartRefID); }
         catch (e) { console.warn(`[Snipe/co:${ctx.name}] applySupercoins failed`, e); }
       }
-      return { cartRefID, grandTotal, selectedAddressId };
+      return { cartRefID, grandTotal, selectedAddressId, rawData: data };
     } catch (e) {
       if (/not serviceable to your pincode|Restricted|logged in|Item not available/.test(e.message)) throw e;
       lastReason = 'parse error: ' + e.message;
@@ -1058,13 +1354,62 @@ export async function runCheckout(target, config, account = null, opts = {}) {
 
     await affiliateWarmup(ctx, target.url, config.affid, config.affExtParam2, { hotDrop: !!opts.hotDrop });
 
+    // Auto-claim / apply product coupons BEFORE initiateCheckout so the
+    // discounted price is reflected inside /api/5/checkout & maxPrice guard!
+    let appliedCoupons = [];
+    if (config.autoCoupon || config.couponCode) {
+      try {
+        appliedCoupons = await discoverAndClaimProductCoupons(
+          ctx,
+          config.autoCoupon ? target.url : '',
+          pincode,
+          config.couponCode || ''
+        );
+      } catch (e) {
+        console.warn(`[Snipe/coupon:${ctx.name}] pre-checkout coupon error:`, e.message);
+      }
+    }
+
     // /api/5/checkout accepts cartContext inline and mints its own
     // cartItemRefId — no /api/5/cart round trip needed. Verified end-to-end
     // 2026-08-25 (see research/probe_buynow.js).
-    let { cartRefID, grandTotal, selectedAddressId } = await initiateCheckout(ctx, lst, qty, {
+    let { cartRefID, grandTotal, selectedAddressId, rawData: coRawData } = await initiateCheckout(ctx, lst, qty, {
       GST_apply: !!config.GST_apply,
       supercoins_apply: !!config.supercoins_apply,
     });
+
+    // Checkout-stage coupon hook: if checkout itself surfaces an unapplied coupon action
+    // (e.g. cart-level coupon checkbox/action), apply it and re-fetch grandTotal.
+    if ((config.autoCoupon || config.couponCode) && coRawData) {
+      try {
+        const coHints = extractCouponHints(coRawData);
+        let appliedCheckoutCoupon = false;
+        for (const arc of coHints.actions.slice(0, 2)) {
+          const r = await runRawCouponAction(ctx, arc);
+          if (r.ok) {
+            appliedCheckoutCoupon = true;
+            if (arc.couponCode) appliedCoupons.push(arc.couponCode);
+          }
+        }
+        for (const code of coHints.codes.slice(0, 2)) {
+          if (appliedCoupons.some((x) => x.toUpperCase() === code.toUpperCase())) continue;
+          const r = await claimCouponCode(ctx, code);
+          if (r.ok) {
+            appliedCheckoutCoupon = true;
+            appliedCoupons.push(code);
+          }
+        }
+        if (appliedCheckoutCoupon) {
+          ({ cartRefID, grandTotal, selectedAddressId } = await initiateCheckout(ctx, lst, qty, {
+            GST_apply: !!config.GST_apply,
+            supercoins_apply: !!config.supercoins_apply,
+          }));
+          logToPopup(`[${ctx.name}] 🎟 Checkout coupon applied · new total ₹${grandTotal}`, 'ok');
+        }
+      } catch (e) {
+        console.warn(`[Snipe/coupon:${ctx.name}] checkout-stage coupon apply failed:`, e.message);
+      }
+    }
     // Only trigger the switch + re-initiate round-trip if the currently-selected
     // shipping address differs from the configured one. When the account's
     // default already matches (common case), we save ~500ms on the hot path.
@@ -1098,30 +1443,30 @@ export async function runCheckout(target, config, account = null, opts = {}) {
 
     if (config.pmode === 'cod') {
       const r = await payCOD(ctx, token);
-      if (r.ok && r.headless) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name };
-      if (r.ok && !r.headless) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name };
+      if (r.ok && r.headless) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name, appliedCoupons };
+      if (r.ok && !r.headless) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name, appliedCoupons };
       throw new Error(r.reason);
     }
 
     if (config.pmode === 'netbank') {
       const r = await payNetbank(ctx, token, config.bank);
-      if (r.ok) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name };
+      if (r.ok) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name, appliedCoupons };
       throw new Error(r.reason);
     }
 
     if (config.pmode === 'creditcard') {
       const r = await payCard(ctx, token, config.card);
-      if (r.ok && r.headless) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name };
-      if (r.ok && !r.headless) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name };
+      if (r.ok && r.headless) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name, appliedCoupons };
+      if (r.ok && !r.headless) return { headless: false, openTab: r.openTab, grandTotal, accountName: ctx.name, appliedCoupons };
       throw new Error(r.reason);
     }
 
     if (config.pmode === 'upi') {
       const r = await payUpi(ctx, token, config.vpa, !!config.deferUpi);
       if (r.ok && r.pending) {
-        return { headless: false, upiPending: r.pending, grandTotal, accountName: ctx.name };
+        return { headless: false, upiPending: r.pending, grandTotal, accountName: ctx.name, appliedCoupons };
       }
-      if (r.ok) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name };
+      if (r.ok) return { headless: true, orderRef: r.orderRef, grandTotal, accountName: ctx.name, appliedCoupons };
       throw new Error(r.reason);
     }
 
@@ -1134,6 +1479,7 @@ export async function runCheckout(target, config, account = null, opts = {}) {
       openTab: { target: paymentUrl, method: 'GET' },
       grandTotal,
       accountName: ctx.name,
+      appliedCoupons,
     };
   } finally {
     if (account) {
