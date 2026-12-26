@@ -814,6 +814,22 @@ function setupLicenseGate() {
     initAppState().catch(() => {});
   });
 
+  // In-app update check against https://rknl.in/snipe/version.json
+  window.snipe.checkUpdate?.().then((upd) => {
+    const banner = $('update-banner');
+    if (!upd?.updateAvailable || !banner) return;
+    if ($('update-banner-text')) {
+      $('update-banner-text').textContent = `Snipe Desktop v${upd.latestVersion} is available (you have v${upd.currentVersion})${upd.changelog ? ' — ' + upd.changelog : ''}`;
+    }
+    banner.style.display = 'flex';
+    if ($('update-download-btn')) {
+      $('update-download-btn').onclick = () => window.snipe.openExternal?.(upd.downloadUrl);
+    }
+    if ($('update-dismiss-btn')) {
+      $('update-dismiss-btn').onclick = () => { banner.style.display = 'none'; };
+    }
+  }).catch(() => {});
+
   function closeAccountModal() {
     accModal.style.display = 'none';
   }

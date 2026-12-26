@@ -67,6 +67,8 @@ contextBridge.exposeInMainWorld('snipe', {
   authGetHwid: () => ipcRenderer.invoke('auth:get-hwid'),
   syncStatus: () => ipcRenderer.invoke('sync:status'),
   syncNow: (forceFull = false) => ipcRenderer.invoke('sync:now', { forceFull }),
+  checkUpdate: () => ipcRenderer.invoke('app:check-update'),
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   billingCreateOrder: (sku) => ipcRenderer.invoke('billing:create-order', { sku }),
   billingVerify: (payload) => ipcRenderer.invoke('billing:verify', payload),
   onStateSynced: (callback) => {

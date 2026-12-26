@@ -1622,6 +1622,51 @@ ipcMain.handle('sync:now', async (_, { forceFull } = {}) => {
   return await cloudSync.syncNow(Boolean(forceFull));
 });
 
+ipcMain.handle('app:check-update', async () => {
+  const currentVersion = app.getVersion();
+  const isMac = process.platform === 'darwin';
+  const isArm = process.arch === 'arm64';
+  try {
+    const resp = await fetch('https://rknl.in/snipe/version.json', {
+      headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!resp.ok) return { ok: false, updateAvailable: false, currentVersion };
+    const data = await resp.json();
+    const latest = String(data.latest_version || currentVersion).trim();
+    const cmp = (a, b) => {
+      const pa = a.split('.').map((n) => parseInt(n, 10) || 0);
+      const pb = b.split('.').map((n) => parseInt(n, 10) || 0);
+      for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+        if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+      }
+      return 0;
+    };
+    const updateAvailable = cmp(latest, currentVersion) > 0;
+    const downloadUrl = isMac
+      ? (isArm ? (data.mac_arm64_url || data.mac_url) : (data.mac_x64_url || data.mac_url))
+      : (data.win_url || 'https://rknl.in/snipe/');
+    return {
+      ok: true,
+      updateAvailable,
+      currentVersion,
+      latestVersion: latest,
+      changelog: data.changelog || '',
+      downloadUrl: downloadUrl || 'https://rknl.in/snipe/',
+    };
+  } catch {
+    return { ok: false, updateAvailable: false, currentVersion };
+  }
+});
+
+ipcMain.handle('app:open-external', (_, url) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+    shell.openExternal(url);
+    return true;
+  }
+  return false;
+});
+
 ipcMain.handle('billing:create-order', async (_, { sku } = {}) => {
   assertLicensed();
   return await licenseManager.createRazorpayOrder(sku || 'fksuite_pro_monthly');
