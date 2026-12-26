@@ -16,6 +16,10 @@
         <span class="brand-tag">PRO</span>
       </div>
       <div class="header-meta">
+        <button id="cloud-sync-btn" type="button" class="user-badge" style="display: none; cursor: pointer;" title="Zero-Knowledge E2EE Cloud Sync · Click to sync now">
+          <span class="user-dot" style="color:#10b981;">☁</span>
+          <span id="cloud-sync-label" class="user-email-tag">E2EE SYNC</span>
+        </button>
         <div id="user-badge" class="user-badge" style="display: none;" title="License info & account settings">
           <span class="user-dot">●</span>
           <span id="user-email-tag" class="user-email-tag">admin@rknl.in</span>
@@ -425,6 +429,7 @@
         </div>
 
         <div id="gate-error" class="gate-error" style="display: none;"></div>
+        <div id="gate-device-picker" style="display: none; margin: 8px 0; padding: 10px; border-radius: 8px; border: 1px solid rgba(245,158,11,0.45); background: rgba(245,158,11,0.08); font-size: 12px;"></div>
 
         <button type="submit" id="gate-submit" class="primary gate-submit-btn">
           <span id="gate-btn-text">AUTHENTICATE & UNLOCK</span>
@@ -439,8 +444,8 @@
         </div>
 
         <div class="gate-field">
-          <label for="reg-password">CREATE PASSWORD (MIN 6 CHARS)</label>
-          <input type="password" id="reg-password" required minlength="6" placeholder="••••••••••••" autocomplete="new-password">
+          <label for="reg-password">CREATE PASSWORD (MIN 8 CHARS)</label>
+          <input type="password" id="reg-password" required minlength="8" placeholder="••••••••••••" autocomplete="new-password">
         </div>
 
         <div id="reg-error" class="gate-error" style="display: none;"></div>
@@ -483,14 +488,25 @@
           <span id="acc-email" class="account-val font-mono">-</span>
         </div>
         <div class="account-row">
+          <span class="account-lbl">Plan</span>
+          <span id="acc-plan" class="account-val font-mono">-</span>
+        </div>
+        <div class="account-row">
           <span class="account-lbl">Subscription Expiry</span>
           <span id="acc-expires" class="account-val font-mono">-</span>
+        </div>
+        <div class="account-row">
+          <span class="account-lbl">E2EE Cloud Sync</span>
+          <span id="acc-sync-info" class="account-val font-mono text-xs">AES-256-GCM · Ready</span>
         </div>
         <div class="account-row">
           <span class="account-lbl">Bound HWID</span>
           <span id="acc-hwid" class="account-val font-mono text-xs">-</span>
         </div>
-        <div class="account-actions">
+        <div class="account-actions" style="flex-wrap: wrap;">
+          <button id="acc-sync-btn" class="secondary" type="button">☁ SYNC NOW</button>
+          <button id="acc-full-sync-btn" class="secondary" type="button">↻ FULL RE-SYNC</button>
+          <button id="acc-refresh-plan-btn" class="secondary" type="button">⟳ REFRESH PLAN</button>
           <button id="acc-unlink-btn" class="secondary" title="Unbind this device on server so you can use your account on MacBook or another PC">UNLINK DEVICE & SIGN OUT</button>
           <button id="acc-logout-btn" class="primary">SIGN OUT</button>
         </div>

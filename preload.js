@@ -61,7 +61,19 @@ contextBridge.exposeInMainWorld('snipe', {
   authLogin: (credentials) => ipcRenderer.invoke('auth:login', credentials),
   authRegister: (credentials) => ipcRenderer.invoke('auth:register', credentials),
   authLogout: (unlinkDevice) => ipcRenderer.invoke('auth:logout', { unlinkDevice }),
+  authRefresh: () => ipcRenderer.invoke('auth:refresh'),
+  authDevices: () => ipcRenderer.invoke('auth:devices'),
+  authKickDevice: (deviceId) => ipcRenderer.invoke('auth:kick-device', deviceId),
   authGetHwid: () => ipcRenderer.invoke('auth:get-hwid'),
+  syncStatus: () => ipcRenderer.invoke('sync:status'),
+  syncNow: (forceFull = false) => ipcRenderer.invoke('sync:now', { forceFull }),
+  billingCreateOrder: (sku) => ipcRenderer.invoke('billing:create-order', { sku }),
+  billingVerify: (payload) => ipcRenderer.invoke('billing:verify', payload),
+  onStateSynced: (callback) => {
+    const handler = (_, state) => callback(state);
+    ipcRenderer.on('snipe:state-synced', handler);
+    return () => ipcRenderer.removeListener('snipe:state-synced', handler);
+  },
   onAuthRevoked: (callback) => {
     const handler = (_, payload) => callback(payload);
     ipcRenderer.on('auth:revoked', handler);

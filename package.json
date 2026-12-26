@@ -1,6 +1,6 @@
 {
   "name": "snipe-desktop",
-  "version": "0.2.0",
+  "version": "2.0.0",
   "private": true,
   "author": "FlashBuy",
   "description": "Desktop control center for Snipe flash checkout workflows.",
@@ -12,15 +12,21 @@
     "pack": "electron-builder --dir",
     "dist": "electron-builder",
     "dist:mac": "electron-builder --mac",
-    "dist:win": "electron-builder --win"
+    "dist:win": "electron-builder --win",
+    "dist:win:protected": "node scripts/build-protected.js --win --publish never",
+    "dist:mac:protected": "node scripts/build-protected.js --mac --publish never"
   },
   "devDependencies": {
+    "@electron/fuses": "^1.8.0",
     "electron": "^37.1.0",
-    "electron-builder": "25.1.8"
+    "electron-builder": "25.1.8",
+    "javascript-obfuscator": "^5.12.2"
   },
   "build": {
     "appId": "com.flashbuy.snipe",
     "productName": "Snipe Desktop",
+    "asar": true,
+    "afterPack": "scripts/afterPack-fuses.js",
     "files": [
       "main.js",
       "preload.js",
@@ -28,12 +34,13 @@
       "renderer.js",
       "styles.css",
       "upi.html",
-      "README.md",
       "engine/**/*",
       "auth/**/*",
       "icon.ico",
       "icon.png",
-      "node_modules/**/*"
+      "node_modules/**/*",
+      "!node_modules/javascript-obfuscator/**/*",
+      "!node_modules/@electron/fuses/**/*"
     ],
     "icon": "icon.ico",
     "win": {
@@ -75,7 +82,7 @@
   },
   "dependencies": {
     "imapflow": "^2.0.7",
-    "undici": "^6.29.0",
-    "socks": "^2.8.10"
+    "socks": "^2.8.10",
+    "undici": "^6.29.0"
   }
 }

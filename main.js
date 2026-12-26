@@ -3,6 +3,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const licenseManager = require('./auth/licenseManager');
+const cloudSync = require('./auth/cloudSync');
 
 // Keep Chromium's cache, cookies, service-worker DB, and app state in one
 // dedicated profile. A separate cache path avoids collisions with stale
@@ -1082,7 +1083,20 @@ function buildAppMenu() {
 function createMainWindow() {
   mainWindow = new BrowserWindow({ width: 1260, height: 860, minWidth: 960, minHeight: 680,
     backgroundColor: '#07090e', icon: path.join(__dirname, 'icon.png'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false } });
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      devTools: !app.isPackaged,
+    } });
+  if (app.isPackaged) {
+    mainWindow.webContents.on('before-input-event', (event, input) => {
+      const key = String(input.key || '').toLowerCase();
+      if (key === 'f12' || ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c'))) {
+        event.preventDefault();
+      }
+    });
+  }
   mainWindow.loadFile('index.html');
   // Hide-to-tray on close: keep the poller alive in the background.
   mainWindow.on('close', (event) => {
@@ -1574,18 +1588,48 @@ function assertLicensed() {
 
 ipcMain.handle('auth:status', () => licenseManager.getStatus());
 ipcMain.handle('auth:login', async (_, credentials) => {
-  return await licenseManager.login(credentials?.email, credentials?.password);
+  const res = await licenseManager.login(credentials?.email, credentials?.password, credentials?.replaceDeviceId || '');
+  if (res.ok) {
+    try { res.sync = await cloudSync.syncNow(true); } catch {}
+    cloudSync.startPeriodicSync();
+  }
+  return res;
 });
 ipcMain.handle('auth:register', async (_, credentials) => {
-  return await licenseManager.register(credentials?.email, credentials?.password);
+  const res = await licenseManager.register(credentials?.email, credentials?.password, credentials?.name || '');
+  if (res.ok) {
+    try { res.sync = await cloudSync.syncNow(true); } catch {}
+    cloudSync.startPeriodicSync();
+  }
+  return res;
 });
 ipcMain.handle('auth:logout', async (_, { unlinkDevice } = {}) => {
   if (trackingActive) {
     trackingActive = false;
   }
-  return await licenseManager.logout(unlinkDevice);
+  cloudSync.stopPeriodicSync();
+  cloudSync.resetCursor();
+  return await licenseManager.logout(unlinkDevice !== false);
 });
+ipcMain.handle('auth:refresh', async () => await licenseManager.refreshSession(true));
+ipcMain.handle('auth:devices', async () => await licenseManager.listDevices());
+ipcMain.handle('auth:kick-device', async (_, deviceId) => await licenseManager.kickDevice(deviceId));
 ipcMain.handle('auth:get-hwid', () => licenseManager.hwid);
+
+ipcMain.handle('sync:status', () => cloudSync.getStatus());
+ipcMain.handle('sync:now', async (_, { forceFull } = {}) => {
+  assertLicensed();
+  return await cloudSync.syncNow(Boolean(forceFull));
+});
+
+ipcMain.handle('billing:create-order', async (_, { sku } = {}) => {
+  assertLicensed();
+  return await licenseManager.createRazorpayOrder(sku || 'fksuite_pro_monthly');
+});
+ipcMain.handle('billing:verify', async (_, payload) => {
+  assertLicensed();
+  return await licenseManager.verifyRazorpayPayment(payload);
+});
 
 ipcMain.handle('state:get', () => {
   assertLicensed();
@@ -1593,7 +1637,14 @@ ipcMain.handle('state:get', () => {
 });
 ipcMain.handle('state:save', (_, state) => {
   assertLicensed();
+  const prevCount = (readState()?.accounts || []).length;
+  const nextCount = (state?.accounts || []).length;
+  const maxAccts = licenseManager.maxAccounts;
+  if (nextCount > prevCount && nextCount > maxAccts) {
+    throw new Error(`Free plan limit reached (${maxAccts} Flipkart accounts). Upgrade to Pro for unlimited accounts.`);
+  }
   writeState(state);
+  cloudSync.recordLocalStateSaved(state);
   return state;
 });
 // Pre-warm all saved accounts: refreshes each account's session cookies so they
@@ -2183,10 +2234,24 @@ app.whenReady().then(async () => {
   createMainWindow();
   createTray();
 
+  cloudSync.configure({
+    licenseManager,
+    readState,
+    writeState,
+    onRemoteApplied: (st) => {
+      mainWindow?.webContents.send('snipe:state-synced', st);
+    },
+  });
+
   try {
-    await licenseManager.init((reason) => {
+    const initRes = await licenseManager.init((reason) => {
+      cloudSync.stopPeriodicSync();
       mainWindow?.webContents.send('auth:revoked', { reason });
     });
+    if (initRes?.ok) {
+      cloudSync.startPeriodicSync();
+      setTimeout(() => { cloudSync.syncNow(false).catch(() => {}); }, 2500);
+    }
   } catch (err) {
     console.warn('[License] Initialization error:', err.message);
   }

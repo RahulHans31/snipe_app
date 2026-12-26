@@ -604,42 +604,61 @@ function setupLicenseGate() {
   }
 
   if (formEl) {
-    formEl.onsubmit = async (e) => {
-      e.preventDefault();
-      const email = $('gate-email').value.trim();
-      const password = $('gate-password').value;
-      if (!email || !password) return;
+      const doLogin = async (replaceDeviceId = '') => {
+        const email = $('gate-email').value.trim();
+        const password = $('gate-password').value;
+        if (!email || !password) return;
 
-      btnEl.disabled = true;
-      btnText.textContent = 'AUTHENTICATING...';
-      errEl.style.display = 'none';
+        btnEl.disabled = true;
+        btnText.textContent = 'AUTHENTICATING...';
+        errEl.style.display = 'none';
+        const devPicker = $('gate-device-picker');
+        if (devPicker) devPicker.style.display = 'none';
 
-      try {
-        const res = await window.snipe.authLogin({ email, password });
-        if (!res.ok) {
-          errEl.textContent = res.error || 'Authentication failed.';
+        try {
+          const res = await window.snipe.authLogin({ email, password, replaceDeviceId });
+          if (!res.ok) {
+            errEl.textContent = res.error || 'Authentication failed.';
+            errEl.style.display = 'block';
+            if (res.code === 'DEVICE_LIMIT_REACHED' && Array.isArray(res.devices) && devPicker) {
+              devPicker.innerHTML = `<div style="font-weight:600;color:#fbbf24;margin-bottom:6px;">Device limit (${res.devices.length}/${res.max_devices}) — pick a device to replace:</div>` +
+                res.devices.map((d) =>
+                  `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-top:1px solid rgba(255,255,255,0.08);">
+                    <span><strong>${escapeHtml(d.device_name || d.device_id)}</strong> <small style="opacity:0.7;">(${escapeHtml(d.platform || '')})</small></span>
+                    <button type="button" class="secondary" data-replace-dev="${escapeHtml(d.device_id)}" style="padding:4px 10px;font-size:11px;">REPLACE</button>
+                  </div>`
+                ).join('');
+              devPicker.style.display = 'block';
+              devPicker.querySelectorAll('[data-replace-dev]').forEach((b) => {
+                b.onclick = () => doLogin(b.getAttribute('data-replace-dev') || '');
+              });
+            }
+            btnEl.disabled = false;
+            btnText.textContent = 'AUTHENTICATE & UNLOCK';
+            return;
+          }
+
+          currentAuthUser = res.user;
+          gateEl.style.display = 'none';
+          btnEl.disabled = false;
+          btnText.textContent = 'AUTHENTICATE & UNLOCK';
+          $('gate-password').value = '';
+
+          updateUserBadge(currentAuthUser);
+          await initAppState();
+          const pulled = res.sync?.pulled || 0;
+          toast(pulled > 0 ? `Authenticated · Cloud synced ${pulled} item(s)` : 'Authenticated · ES256 License unlocked');
+        } catch (err) {
+          errEl.textContent = err.message || 'Network error connecting to license server.';
           errEl.style.display = 'block';
           btnEl.disabled = false;
           btnText.textContent = 'AUTHENTICATE & UNLOCK';
-          return;
         }
-
-        currentAuthUser = res.user;
-        gateEl.style.display = 'none';
-        btnEl.disabled = false;
-        btnText.textContent = 'AUTHENTICATE & UNLOCK';
-        $('gate-password').value = '';
-
-        updateUserBadge(currentAuthUser);
-        await initAppState();
-        toast('Authenticated · License unlocked');
-      } catch (err) {
-        errEl.textContent = err.message || 'Network error connecting to license server.';
-        errEl.style.display = 'block';
-        btnEl.disabled = false;
-        btnText.textContent = 'AUTHENTICATE & UNLOCK';
-      }
-    };
+      };
+      formEl.onsubmit = async (e) => {
+        e.preventDefault();
+        await doLogin('');
+      };
   }
 
   const tabLogin = $('gate-tab-login');
@@ -690,7 +709,19 @@ function setupLicenseGate() {
           return;
         }
 
-        regSuccess.innerHTML = `<div>✓ Account registered: <strong>${escapeHtml(res.email)}</strong></div><div style="margin-top: 4px; font-size: 11px;">Pending approval. Tap the WhatsApp button below to activate your 1-Month license (₹5,000).</div>`;
+        if (res.user) {
+          currentAuthUser = res.user;
+          gateEl.style.display = 'none';
+          regBtn.disabled = false;
+          regBtnText.textContent = 'REGISTER & BIND DEVICE';
+          $('reg-password').value = '';
+          updateUserBadge(currentAuthUser);
+          await initAppState();
+          toast(`Welcome ${res.email}! Free plan active with E2EE Cloud Sync.`);
+          return;
+        }
+
+        regSuccess.innerHTML = `<div>✓ Account registered: <strong>${escapeHtml(res.email)}</strong></div>`;
         regSuccess.style.display = 'block';
         regBtn.disabled = false;
         regBtnText.textContent = 'ACCOUNT CREATED';
@@ -716,13 +747,72 @@ function setupLicenseGate() {
   const accUnlinkBtn = $('acc-unlink-btn');
   const accLogoutBtn = $('acc-logout-btn');
 
-  function openAccountModal() {
+  async function openAccountModal() {
     if (!currentAuthUser) return;
     $('acc-email').textContent = currentAuthUser.email || '-';
-    $('acc-expires').textContent = currentAuthUser.expires_at || 'ACTIVE';
+    if ($('acc-plan')) {
+      const cap = (currentAuthUser.max_accounts || 5) >= 999999 ? 'Unlimited' : `${currentAuthUser.max_accounts} accts`;
+      $('acc-plan').textContent = `${String(currentAuthUser.plan_label || currentAuthUser.plan || 'FREE').toUpperCase()} (${cap})`;
+    }
+    $('acc-expires').textContent = currentAuthUser.expires_at
+      ? new Date(currentAuthUser.expires_at).toLocaleDateString()
+      : (currentAuthUser.plan === 'free' ? 'Free Tier' : 'ACTIVE');
     $('acc-hwid').textContent = currentHwid || '-';
+    if ($('acc-sync-info') && window.snipe.syncStatus) {
+      try {
+        const st = await window.snipe.syncStatus();
+        $('acc-sync-info').textContent = st.lastSyncAt
+          ? `AES-256-GCM · Rev #${st.lastServerRev} (${new Date(st.lastSyncAt * 1000).toLocaleTimeString()})`
+          : 'AES-256-GCM · Not synced yet';
+      } catch {}
+    }
     accModal.style.display = 'flex';
   }
+
+  async function runCloudSyncUi(forceFull = false) {
+    const btn = $('cloud-sync-btn');
+    const lbl = $('cloud-sync-label');
+    if (lbl) lbl.textContent = 'SYNCING…';
+    if (btn) btn.disabled = true;
+    try {
+      const r = await window.snipe.syncNow(forceFull);
+      if (r?.ok) {
+        if (r.pulled > 0) await initAppState();
+        toast(`E2EE Cloud Synced · pulled ${r.pulled || 0}, pushed ${r.pushed || 0}`);
+        if (lbl) lbl.textContent = 'SYNCED';
+      } else {
+        toast(r?.error || 'Cloud sync failed');
+        if (lbl) lbl.textContent = 'SYNC ERR';
+      }
+    } catch (e) {
+      toast(e?.message || 'Cloud sync failed');
+      if (lbl) lbl.textContent = 'SYNC ERR';
+    } finally {
+      if (btn) btn.disabled = false;
+      setTimeout(() => { if (lbl) lbl.textContent = 'E2EE SYNC'; }, 3500);
+    }
+  }
+
+  if ($('cloud-sync-btn')) $('cloud-sync-btn').onclick = () => runCloudSyncUi(false);
+  if ($('acc-sync-btn')) $('acc-sync-btn').onclick = async () => { await runCloudSyncUi(false); openAccountModal(); };
+  if ($('acc-full-sync-btn')) $('acc-full-sync-btn').onclick = async () => { await runCloudSyncUi(true); openAccountModal(); };
+  if ($('acc-refresh-plan-btn')) {
+    $('acc-refresh-plan-btn').onclick = async () => {
+      const ref = await window.snipe.authRefresh();
+      if (ref?.ok && ref.user) {
+        currentAuthUser = ref.user;
+        updateUserBadge(currentAuthUser);
+        openAccountModal();
+        toast(`Plan synced: ${ref.user.plan_label || ref.user.plan}`);
+      } else {
+        toast(ref?.reason || 'Could not refresh plan');
+      }
+    };
+  }
+
+  window.snipe.onStateSynced?.(() => {
+    initAppState().catch(() => {});
+  });
 
   function closeAccountModal() {
     accModal.style.display = 'none';
@@ -770,19 +860,24 @@ function setupLicenseGate() {
 
 function updateUserBadge(user) {
   const badge = $('user-badge');
+  const syncBtn = $('cloud-sync-btn');
   const emailTag = $('user-email-tag');
   const expiryTag = $('user-expiry-tag');
   if (!badge) return;
 
   if (user && user.email) {
     emailTag.textContent = user.email;
-    if (user.expires_at) {
+    if (user.plan_label || user.plan) {
+      expiryTag.textContent = String(user.plan_label || user.plan).toUpperCase();
+    } else if (user.expires_at) {
       const expDate = new Date(user.expires_at);
       expiryTag.textContent = expDate.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }).toUpperCase();
     }
     badge.style.display = 'inline-flex';
+    if (syncBtn) syncBtn.style.display = 'inline-flex';
   } else {
     badge.style.display = 'none';
+    if (syncBtn) syncBtn.style.display = 'none';
   }
 }
 
