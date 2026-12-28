@@ -47,18 +47,18 @@ jobs:
           sips -z 512 512 icon.png
           sips -g pixelWidth -g pixelHeight icon.png
 
-      - name: Build Protected Commercial macOS v2.1.0 (.dmg + .zip for arm64 & x64)
+      - name: Build Protected Commercial macOS v2.2.0 (.dmg + .zip for arm64 & x64)
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          node scripts/build-protected.js --mac --arm64 --publish never --config.dmg.title="Snipe Desktop 2.1.0 arm64"
-          node scripts/build-protected.js --mac --x64 --publish never --config.dmg.title="Snipe Desktop 2.1.0 x64"
+          node scripts/build-protected.js --mac --arm64 --publish never --config.dmg.title="Snipe Desktop 2.2.0 arm64"
+          node scripts/build-protected.js --mac --x64 --publish never --config.dmg.title="Snipe Desktop 2.2.0 x64"
           ls -lh dist/*.dmg dist/*.zip
 
       - name: Upload macOS Commercial Protected Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Snipe-Desktop-v2.1.0-macOS-Protected
+          name: Snipe-Desktop-v2.2.0-macOS-Protected
           path: |
             dist/*.dmg
             dist/*.zip

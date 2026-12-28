@@ -34,7 +34,16 @@ export function createCheckoutContext(account, opts = {}) {
     dc,
     name: account?.name || 'default',
     accountId: account?.id || null,
+    signal: opts.signal || null,
   };
+}
+
+function checkAborted(ctx) {
+  if (ctx?.signal?.aborted) {
+    const err = new Error('Lane stopped by user');
+    err.name = 'LaneAbortError';
+    throw err;
+  }
 }
 
 // Snapshot the browser's Flipkart cookies into a fresh jar — used when no
@@ -58,6 +67,7 @@ function logToPopup(text, kind = 'info') {
 // installs the requested account into Chrome's managed cookie jar and uses
 // credentials: 'include'. Account runs are serialized in offscreen.js.
 async function fkFetch(ctx, url, init = {}) {
+  checkAborted(ctx);
   const headers = { 'X-Snipe-Ctx-Id': ctx.id, ...(init.headers || {}) };
   const r = await chrome.runtime.sendMessage({
     type: 'FK_FETCH',
@@ -67,6 +77,7 @@ async function fkFetch(ctx, url, init = {}) {
     headers,
     body: init.body,
   });
+  checkAborted(ctx);
   if (!r?.ok) throw new Error(`FK_FETCH failed: ${r?.error || 'unknown'}`);
   const response = new Response(r.bodyText, { status: r.status, statusText: r.statusText });
   Object.defineProperty(response, 'finalUrl', { value: r.finalUrl || url });
@@ -718,12 +729,14 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
 
   let networkErrCount = 0;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    checkAborted(ctx);
     let res, data;
     try {
       ({ res, data } = await fkRomeFetch(ctx, '/api/5/checkout?loginFlow=false&view=FLIPKART', {
         method: 'POST', body,
       }));
     } catch (fetchErr) {
+      if (fetchErr?.name === 'LaneAbortError' || ctx?.signal?.aborted) throw fetchErr;
       networkErrCount++;
       const retryable = fetchErr.name === 'AbortError'
         || /fetch failed|network|ECONNRESET|ENOTFOUND|ETIMEDOUT/i.test(fetchErr.message);
@@ -851,6 +864,7 @@ async function initiateCheckout(ctx, lst, qty, cfg) {
       }
       return { cartRefID, grandTotal, selectedAddressId, rawData: data };
     } catch (e) {
+      if (e?.name === 'LaneAbortError' || ctx?.signal?.aborted) throw e;
       if (/not serviceable to your pincode|Restricted|logged in|Item not available/.test(e.message)) throw e;
       lastReason = 'parse error: ' + e.message;
       console.warn(`[Snipe/co:${ctx.name}] initiateCheckout attempt ${attempt}: parse error`, e.message);
@@ -951,6 +965,19 @@ async function submitFinalOrder(ctx, action) {
   };
 }
 
+async function finalizePaymentSuccess(ctx, pa, data) {
+  let finalOrder = null;
+  if (pa?.target || pa?.url) {
+    try {
+      finalOrder = await submitFinalOrder(ctx, pa);
+    } catch (error) {
+      console.warn(`[Snipe/co:${ctx.name}] final order callback failed:`, error.message);
+    }
+  }
+  const orderRef = finalOrder?.orderRef || extractPaymentOrderRef(data);
+  return { orderRef, finalOrder };
+}
+
 async function payCOD(ctx, token) {
   const body = JSON.stringify({
     token,
@@ -1046,9 +1073,9 @@ async function payCard(ctx, token, card) {
     const rtype = data?.response_type;
     const pa = data?.primary_action;
 
-    // Non-3DS or auto-approved: headless success.
+    // Non-3DS or auto-approved: finalize callback with Flipkart and extract orderRef.
     if (rtype === 'PAYMENT_SUCCESS') {
-      const orderRef = extractOrderRef(pa);
+      const { orderRef } = await finalizePaymentSuccess(ctx, pa, data);
       return { ok: true, headless: true, orderRef };
     }
 
@@ -1207,8 +1234,8 @@ async function payUpi(ctx, token, vpa, deferPolling = false) {
 
     const rtype = poll?.response_type;
     if (rtype === 'PAYMENT_SUCCESS') {
-      const pa = poll?.primary_action;
-      const orderRef = extractOrderRef(pa);
+      const pa = poll?.primary_action || poll?.primaryAction;
+      const { orderRef } = await finalizePaymentSuccess(ctx, pa, poll);
       return { ok: true, headless: true, orderRef };
     }
     if (rtype === 'PAYMENT_FAILURE') {
@@ -1229,7 +1256,9 @@ async function pollUpiUntilDone(ctx, pending) {
 
     const rtype = poll?.response_type;
     if (rtype === 'PAYMENT_SUCCESS') {
-      return { ok: true, headless: true, orderRef: extractOrderRef(poll?.primary_action) };
+      const pa = poll?.primary_action || poll?.primaryAction;
+      const { orderRef } = await finalizePaymentSuccess(ctx, pa, poll);
+      return { ok: true, headless: true, orderRef };
     }
     if (rtype === 'PAYMENT_FAILURE') {
       return { ok: false, reason: poll?.response_message || 'UPI payment failed' };
@@ -1281,7 +1310,9 @@ export async function pollUpiOnce(pending, account = null) {
   try {
     const poll = await payUpiPoll(ctx, pending.token, pending.txn_id);
     if (poll?.response_type === 'PAYMENT_SUCCESS') {
-      return { done: true, ok: true, orderRef: extractOrderRef(poll.primary_action) };
+      const pa = poll?.primary_action || poll?.primaryAction;
+      const { orderRef } = await finalizePaymentSuccess(ctx, pa, poll);
+      return { done: true, ok: true, orderRef };
     }
     if (poll?.response_type === 'PAYMENT_FAILURE') {
       return { done: true, ok: false, reason: poll.response_message || 'UPI payment failed' };
@@ -1352,7 +1383,7 @@ export async function runCheckout(target, config, account = null, opts = {}) {
     }
     console.log(`[Snipe/co:${ctx.name}] LID:`, lst);
 
-    await affiliateWarmup(ctx, target.url, config.affid, config.affExtParam2, { hotDrop: !!opts.hotDrop });
+    // Affiliate HTML warmup intentionally removed: eliminates 500-1200ms hot-drop delay.
 
     // Auto-claim / apply product coupons BEFORE initiateCheckout so the
     // discounted price is reflected inside /api/5/checkout & maxPrice guard!
@@ -1438,7 +1469,9 @@ export async function runCheckout(target, config, account = null, opts = {}) {
       throw new Error(`Price guard: ₹${grandTotal} exceeds max ₹${maxPrice} · aborting checkout`);
     }
 
+    checkAborted(ctx);
     const token = await getPaymentToken(ctx);
+    checkAborted(ctx);
     console.log(`[Snipe/co:${ctx.name}] payment token acquired`);
 
     if (config.pmode === 'cod') {

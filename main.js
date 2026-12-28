@@ -44,6 +44,9 @@ const paymentWindows = new Map();
 const upiWindows = new Map();
 const checkoutContexts = new Map();
 const laneStates = new Map(); // jobId -> { id, label, phase, detail, startedAt }
+const activeLaneControllers = new Map(); // jobId -> AbortController
+const AUTO_ENGAGE_FLAG = process.argv.includes('--auto-engage') || process.env.SNIPE_AUTO_ENGAGE === '1';
+let autoEngageTriggered = false;
 let runCheckout;
 let engineReady;
 let DC_POOL;
@@ -138,7 +141,42 @@ function engageBurst(durationMs, reason = 'manual', { extendOnly = false } = {})
   return burstUntil;
 }
 const checkoutInFlight = new Set();
-const paymentReadyProducts = new Set();
+const activePaymentWindows = new Map(); // productId -> Set<windowKey>
+const productRestockCooldownUntil = new Map(); // productId -> epochMs
+const HEADLESS_RESTOCK_COOLDOWN_MS = 10_000;
+
+function registerProductWindow(productId, windowKey) {
+  if (!productId || !windowKey) return;
+  let set = activePaymentWindows.get(productId);
+  if (!set) {
+    set = new Set();
+    activePaymentWindows.set(productId, set);
+  }
+  set.add(windowKey);
+}
+
+function unregisterProductWindow(productId, windowKey) {
+  if (!productId) return;
+  const set = activePaymentWindows.get(productId);
+  if (!set) return;
+  if (windowKey) set.delete(windowKey);
+  if (!windowKey || set.size === 0) activePaymentWindows.delete(productId);
+}
+
+function isProductBlockedFromPoll(productId) {
+  if (!productId) return false;
+  if (checkoutInFlight.has(productId)) return true;
+  if ((activePaymentWindows.get(productId)?.size || 0) > 0) return true;
+  const until = productRestockCooldownUntil.get(productId) || 0;
+  if (until > Date.now()) return true;
+  if (until > 0) productRestockCooldownUntil.delete(productId);
+  return false;
+}
+
+function clearProductLocks() {
+  activePaymentWindows.clear();
+  productRestockCooldownUntil.clear();
+}
 // Login flow state — one struct, one auto-timeout. When the timeout fires or
 // verifyLoginOtp succeeds/fails, endLoginSession() restores the pre-login
 // cookies so the browser session stays consistent even if the user walks away.
@@ -665,9 +703,14 @@ async function pollServiceability(targets, pincode, depth = 0) {
         ?? listing.pricing?.prices?.find((p) => p.priceType === 'FSP')?.value
         ?? 0);
       const effectiveMaxPrice = Number(target.maxPrice) || Number(readState().settings?.maxPrice) || 0;
+      const globalAutoCoupon = readState().settings?.autoCoupon === true;
+      const couponEnabled = target.autoCoupon === true || Boolean(target.couponCode) || (target.autoCoupon !== false && globalAutoCoupon);
       if (effectiveMaxPrice > 0 && currentPrice > 0 && currentPrice > effectiveMaxPrice) {
-        console.log(`[Snipe/poll] skipping ${target.name} · price ₹${currentPrice} exceeds max ₹${effectiveMaxPrice}`);
-        continue;
+        if (!couponEnabled) {
+          console.log(`[Snipe/poll] skipping ${target.name} · price ₹${currentPrice} exceeds max ₹${effectiveMaxPrice}`);
+          continue;
+        }
+        console.log(`[Snipe/poll] ${target.name} pre-coupon ₹${currentPrice} > max ₹${effectiveMaxPrice} · allowing into checkout for coupon evaluation`);
       }
 
       // Dig into every known LID field in the serviceability response so we
@@ -1182,7 +1225,11 @@ function openPaymentWindow(target, url, upiPending = null) {
     webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, partition }
   });
   paymentWindows.set(target.id, win);
-  win.on('closed', () => { paymentWindows.delete(target.id); paymentReadyProducts.delete(target.productId); });
+  registerProductWindow(target.productId, `pay:${target.id}`);
+  win.on('closed', () => {
+    paymentWindows.delete(target.id);
+    unregisterProductWindow(target.productId, `pay:${target.id}`);
+  });
   win.webContents.setWindowOpenHandler(({ url: popupUrl }) => {
     if (isPaymentUrl(popupUrl)) { openPaymentWindow(target, popupUrl); return { action: 'deny' }; }
     shell.openExternal(popupUrl);
@@ -1312,7 +1359,11 @@ function openUpiWindow(target, pending) {
   if (existing && !existing.isDestroyed()) { existing.focus(); return existing; }
   const win = new BrowserWindow({ width: 430, height: 650, title: `Snipe · UPI QR · ${target.name}`, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
   upiWindows.set(target.id, win);
-  win.on('closed', () => upiWindows.delete(target.id));
+  registerProductWindow(target.productId, `upi:${target.id}`);
+  win.on('closed', () => {
+    upiWindows.delete(target.id);
+    unregisterProductWindow(target.productId, `upi:${target.id}`);
+  });
   win.loadFile('upi.html');
   win.webContents.on('did-finish-load', () => {
     win.webContents.executeJavaScript(`window.renderUpi(${JSON.stringify({
@@ -1347,15 +1398,20 @@ async function pollUpiCompletion(paymentTarget, pending, account) {
       telegramAlert(`UPI order placed\n${paymentTarget.name}${result.orderRef ? `\nOrder: ${result.orderRef}` : ''}`, 'placed');
       recordOrder({ orderRef: result.orderRef, target: paymentTarget, accountName: account?.name || 'browser', grandTotal: null });
       incrementTargetBought(paymentTarget, paymentTarget._orderQty || 1);
+      unregisterProductWindow(paymentTarget.productId, `upi:${paymentTarget.id}`);
+      unregisterProductWindow(paymentTarget.productId, `pay:${paymentTarget.id}`);
+      productRestockCooldownUntil.set(paymentTarget.productId, Date.now() + HEADLESS_RESTOCK_COOLDOWN_MS);
     } else {
       const reason = result?.reason || 'UPI payment did not complete';
       pushUpiStatus(paymentTarget, { kind: 'failed', reason });
       emit({ kind: 'err', text: `UPI payment failed · ${paymentTarget.name} · ${reason}` });
       telegramAlert(`UPI payment failed\n${paymentTarget.name}\n${reason}`, 'failed');
+      unregisterProductWindow(paymentTarget.productId, `upi:${paymentTarget.id}`);
     }
   } catch (err) {
     pushUpiStatus(paymentTarget, { kind: 'failed', reason: err.message });
     emit({ kind: 'err', text: `UPI polling error · ${paymentTarget.name} · ${err.message}` });
+    unregisterProductWindow(paymentTarget.productId, `upi:${paymentTarget.id}`);
   }
 }
 
@@ -1388,14 +1444,46 @@ function classifyCheckoutError(msg = '') {
 async function runParallelCheckout(targets, config) {
   await loadCheckoutEngine();
   const state = readState();
-  const accounts = state.accounts || [];
+  // Deduplicate accounts by normalized name (keep newest capturedAt/updatedAt, preserve lastAddressId)
+  // so duplicate login + batch-otp entries for the same Flipkart account NEVER fire twice on a drop!
+  const rawAccounts = state.accounts || [];
+  const acctByKey = new Map();
+  for (const a of rawAccounts) {
+    const nk = String(a?.name || a?.phone || a?.email || a?.id || '').trim().toLowerCase();
+    if (!nk) continue;
+    const prev = acctByKey.get(nk);
+    if (!prev) {
+      acctByKey.set(nk, a);
+    } else {
+      const prevTs = Number(prev.updatedAt || prev.capturedAt || 0);
+      const curTs = Number(a.updatedAt || a.capturedAt || 0);
+      if (curTs >= prevTs) {
+        acctByKey.set(nk, (!a.lastAddressId && prev.lastAddressId) ? { ...a, lastAddressId: prev.lastAddressId } : a);
+      } else if (!prev.lastAddressId && a.lastAddressId) {
+        acctByKey.set(nk, { ...prev, lastAddressId: a.lastAddressId });
+      }
+    }
+  }
+  const accounts = Array.from(acctByKey.values()).sort((a, b) => {
+    const rank = (x) => (x.health === 'live' ? 0 : x.health === 'expired' ? 2 : 1);
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
+    return Number(b.lastWarmedAt || b.capturedAt || 0) - Number(a.lastWarmedAt || a.capturedAt || 0);
+  });
+  if (accounts.length < rawAccounts.length) {
+    emit({ kind: 'info', text: `Deduplicated ${rawAccounts.length - accounts.length} duplicate account entry${rawAccounts.length - accounts.length === 1 ? '' : 's'} before checkout` });
+  }
   // Snapshot the active Electron session once. Passing a private cookie jar to
   // every job prevents parallel targets from observing a session mutation made
   // by another checkout attempt.
   const sessionCookies = accounts.length ? null : await browserCookies();
   // Per-target maxQty budget tracker (prevents over-buying across parallel accounts)
   const targetBudgets = new Map();
+  const seenTargetPids = new Set();
   const eligibleTargets = targets.filter((t) => {
+    const pidKey = String(t.productId || t.id || '').trim().toUpperCase();
+    if (pidKey && seenTargetPids.has(pidKey)) return false;
+    if (pidKey) seenTargetPids.add(pidKey);
     const maxQ = Number(t.maxQty) || 0;
     const bought = Number(t.boughtQty) || 0;
     if (maxQ > 0 && bought >= maxQ) {
@@ -1470,19 +1558,19 @@ async function runParallelCheckout(targets, config) {
       updateLane(job.jobId, { phase: 'running', detail: `lane ${lane} · ${coCfg.pmode}×${coCfg.qty}${couponTag}` });
       emit({ kind: 'action', text: `Lane ${lane} starting ${label} · ${coCfg.pmode} qty=${coCfg.qty}${couponTag} · DC=${job.startDc}` });
       let orderConfirmedOrPending = false;
+      const laneCtrl = new AbortController();
+      activeLaneControllers.set(job.jobId, laneCtrl);
       try {
         emit({ kind: 'action', text: `Checkout flow started · ${label}` });
-        const result = await runCheckout(job.target, coCfg, job.account, { startDc: job.startDc, hotDrop: !!config.hotDrop });
+        const result = await runCheckout(job.target, coCfg, job.account, { startDc: job.startDc, hotDrop: !!config.hotDrop, signal: laneCtrl.signal });
         if (result?.openTab?.target) {
           orderConfirmedOrPending = true;
           const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [], _orderQty: coCfg.qty };
-          paymentReadyProducts.add(job.target.productId);
           openPaymentWindow(paymentTarget, result.openTab.target);
           updateLane(job.jobId, { phase: 'payment', detail: 'manual page opened' });
         } else if (result?.upiPending) {
           orderConfirmedOrPending = true;
           const paymentTarget = { ...job.target, id: `${job.target.productId}:${job.account?.id || 'browser'}`, name: label, accountCookies: job.account?.cookies || [], _orderQty: coCfg.qty };
-          paymentReadyProducts.add(job.target.productId);
           const paymentUrl = `https://www.flipkart.com/payments?isRevampedDesktopView=true&token=${encodeURIComponent(result.upiPending.token || '')}`;
           openPaymentWindow(paymentTarget, paymentUrl, result.upiPending);
           openUpiWindow(paymentTarget, result.upiPending);
@@ -1499,7 +1587,8 @@ async function runParallelCheckout(targets, config) {
             budget.reserved = Math.max(0, budget.reserved - reservedUnits);
           }
           incrementTargetBought(job.target, coCfg.qty);
-          paymentReadyProducts.add(job.target.productId);
+          // Short restock cooldown instead of permanent lock so wave-2 restocks / maxQty > 1 continue cleanly
+          productRestockCooldownUntil.set(job.target.productId, Date.now() + HEADLESS_RESTOCK_COOLDOWN_MS);
           const couponLine = result.appliedCoupons?.length ? `\nCoupons: ${result.appliedCoupons.join(', ')}` : '';
           const text = result.orderRef
             ? `Order confirmed\n${label}\nOrder: ${result.orderRef}${couponLine}`
@@ -1521,11 +1610,17 @@ async function runParallelCheckout(targets, config) {
           budget.reserved = Math.max(0, budget.reserved - reservedUnits);
         }
         const reason = error?.message || String(error);
-        const errorKind = classifyCheckoutError(reason);
-        emit({ kind: 'err', text: `Failed: ${label} · [${errorKind}] ${reason}` });
-        telegramAlert(`❌ Checkout failed\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\n[${errorKind}] ${reason}`, 'failed');
-        updateLane(job.jobId, { phase: 'error', detail: reason, errorKind });
+        if (error?.name === 'LaneAbortError' || laneCtrl.signal.aborted) {
+          emit({ kind: 'warn', text: `Stopped lane: ${label}` });
+          updateLane(job.jobId, { phase: 'error', detail: 'stopped by user', errorKind: 'STOPPED' });
+        } else {
+          const errorKind = classifyCheckoutError(reason);
+          emit({ kind: 'err', text: `Failed: ${label} · [${errorKind}] ${reason}` });
+          telegramAlert(`❌ Checkout failed\nAccount: ${job.account?.name || 'current session'}\nProduct: ${job.target.name}\n[${errorKind}] ${reason}`, 'failed');
+          updateLane(job.jobId, { phase: 'error', detail: reason, errorKind });
+        }
       } finally {
+        activeLaneControllers.delete(job.jobId);
         // Persist refreshed session cookies (at/fk_ts etc.) back onto the saved
         // account so logins survive Flipkart's periodic token rotation.
         const accountId = job.account?.id;
@@ -1651,8 +1746,7 @@ async function runTrackingLoop(targets, config, runId) {
         if (Array.isArray(found) && found.length) available.push(...found);
       }
       clearPollFailure();
-      const hits = available.filter((target) => !checkoutInFlight.has(target.productId)
-        && !paymentReadyProducts.has(target.productId));
+      const hits = available.filter((target) => !isProductBlockedFromPoll(target.productId));
       if (hits.length) {
         emptyPolls = 0;
         hits.forEach((target) => checkoutInFlight.add(target.productId));
@@ -1704,6 +1798,7 @@ ipcMain.handle('auth:login', async (_, credentials) => {
   if (res.ok) {
     try { res.sync = await cloudSync.syncNow(true); } catch {}
     cloudSync.startPeriodicSync();
+    startAccountKeepaliveLoop();
   }
   return res;
 });
@@ -1712,6 +1807,7 @@ ipcMain.handle('auth:register', async (_, credentials) => {
   if (res.ok) {
     try { res.sync = await cloudSync.syncNow(true); } catch {}
     cloudSync.startPeriodicSync();
+    startAccountKeepaliveLoop();
   }
   return res;
 });
@@ -1719,6 +1815,7 @@ ipcMain.handle('auth:logout', async (_, { unlinkDevice } = {}) => {
   if (trackingActive) {
     trackingActive = false;
   }
+  if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
   cloudSync.stopPeriodicSync();
   cloudSync.resetCursor();
   return await licenseManager.logout(unlinkDevice !== false);
@@ -1804,62 +1901,163 @@ ipcMain.handle('state:save', (_, state) => {
   cloudSync.recordLocalStateSaved(state);
   return state;
 });
-// Pre-warm all saved accounts: refreshes each account's session cookies so they
-// don't expire by drop time. Blocked when the tracker is engaged — do NOT warm
-// during autobuy, it creates concurrent session mutations on shared cookie jars.
+// 24/7 Safe Account Keepalive & Health Check:
+// Uses isolated per-account Cookie headers against /4/user/state (never touches
+// session.defaultSession or active checkout contexts), so it safely runs both
+// on-demand AND automatically every 4 hours even while tracking is active.
+const KEEPALIVE_INTERVAL_MS = 4 * 60 * 60 * 1000;
+let _warmInFlight = false;
+let _keepaliveTimer = null;
+
+async function warmSingleAccountSession(account) {
+  if (!Array.isArray(account?.cookies) || !account.cookies.length) {
+    return { ok: false, health: 'expired', error: 'No cookies', cookies: account?.cookies || [] };
+  }
+  const clonedCookies = account.cookies.map((c) => ({ ...c }));
+  let dc = 1;
+  let lastStatus = 0;
+  let data = null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cookieStr = clonedCookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    const response = await flipkartFetch(`https://${dc}.rome.api.flipkart.com/4/user/state`, {
+      method: 'POST',
+      headers: {
+        'User-Agent': WARM_UA,
+        'X-User-Agent': FK_DESKTOP_UA,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Origin: 'https://www.flipkart.com',
+        Referer: 'https://www.flipkart.com/',
+        Cookie: cookieStr,
+      },
+      body: '{}',
+      signal: AbortSignal.timeout(12000),
+    });
+    lastStatus = response.status;
+    const setCookies = typeof response.headers.getSetCookie === 'function'
+      ? response.headers.getSetCookie()
+      : [];
+    for (const raw of setCookies) {
+      const [pair] = raw.split(';');
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx < 0) continue;
+      const name = pair.slice(0, eqIdx).trim();
+      const value = pair.slice(eqIdx + 1).trim();
+      if (!name) continue;
+      const existing = clonedCookies.find((c) => c.name === name);
+      if (existing) existing.value = value;
+      else clonedCookies.push({ name, value, domain: '.flipkart.com', path: '/', secure: true });
+    }
+    data = await response.json().catch(() => null);
+    if (response.status === 406 && data?.ERROR_MESSAGE === 'DC Change') {
+      const nextDc = Number(data?.META_INFO?.dcInfo?.id || data?.RESPONSE?.id);
+      if ([1, 2].includes(nextDc) && nextDc !== dc) {
+        dc = nextDc;
+        continue;
+      }
+    }
+    break;
+  }
+
+  const isLoggedIn = Boolean(
+    data?.RESPONSE?.meta?.loc ||
+    data?.RESPONSE?.versionedData?.userService ||
+    data?.RESPONSE?.versionedData?.lockinResponse
+  );
+  if (isLoggedIn) {
+    return { ok: true, health: 'live', status: lastStatus, cookies: clonedCookies };
+  }
+  if (lastStatus === 401 || (lastStatus === 200 && data && !isLoggedIn)) {
+    return { ok: false, health: 'expired', status: lastStatus, error: 'Session expired', cookies: clonedCookies };
+  }
+  return { ok: false, health: account.health || 'unknown', status: lastStatus, error: `HTTP ${lastStatus}`, cookies: clonedCookies };
+}
+
+async function warmAllAccountsSafe({ silent = false } = {}) {
+  if (_warmInFlight) return { ok: false, error: 'Account warm already in progress.' };
+  if (checkoutInFlight.size > 0) {
+    return { ok: false, error: 'Skipped keepalive while checkout is in flight.' };
+  }
+  const initialAccounts = (readState()?.accounts || []).map((a) => ({
+    id: a.id,
+    name: a.name,
+    prevHealth: a.health || 'unknown',
+    cookies: Array.isArray(a.cookies) ? a.cookies : [],
+  }));
+  if (!initialAccounts.length) return { ok: false, error: 'No saved accounts to warm.' };
+
+  _warmInFlight = true;
+  const results = [];
+  const newlyExpired = [];
+  try {
+    for (const snap of initialAccounts) {
+      if (checkoutInFlight.size > 0) break;
+      try {
+        const res = await warmSingleAccountSession(snap);
+        const now = Date.now();
+        const latestState = readState();
+        const idx = (latestState.accounts || []).findIndex((a) => a.id === snap.id);
+        if (idx >= 0) {
+          latestState.accounts[idx] = {
+            ...latestState.accounts[idx],
+            cookies: res.cookies?.length ? res.cookies : latestState.accounts[idx].cookies,
+            health: res.health,
+            healthCheckedAt: now,
+            lastWarmedAt: res.ok ? now : latestState.accounts[idx].lastWarmedAt,
+          };
+          writeState(latestState);
+        }
+        if (res.health === 'expired' && snap.prevHealth !== 'expired') {
+          newlyExpired.push(snap.name);
+        }
+        results.push({ id: snap.id, name: snap.name, ok: res.ok, health: res.health, status: res.status, error: res.error });
+      } catch (err) {
+        results.push({ id: snap.id, name: snap.name, ok: false, health: snap.prevHealth, error: err.message });
+      }
+      await delay(silent ? 600 : 300);
+    }
+
+    const finalState = readState();
+    mainWindow?.webContents.send('snipe:state-synced', finalState);
+    const liveCount = results.filter((r) => r.health === 'live').length;
+    const expCount = results.filter((r) => r.health === 'expired').length;
+    if (!silent || expCount > 0) {
+      emit({
+        kind: expCount > 0 ? 'warn' : 'info',
+        text: `Session keepalive complete · ${liveCount} LIVE · ${expCount} EXPIRED (${results.length} checked)`,
+      });
+    }
+    if (newlyExpired.length > 0) {
+      const preview = newlyExpired.slice(0, 8).join(', ') + (newlyExpired.length > 8 ? ` +${newlyExpired.length - 8} more` : '');
+      telegramAlert(`⚠️ Snipe Session Alert\n${newlyExpired.length} Flipkart account(s) expired:\n${preview}\nRe-login before the next drop.`, 'failed');
+    }
+    return { ok: true, results, liveCount, expiredCount: expCount };
+  } finally {
+    _warmInFlight = false;
+  }
+}
+
+function startAccountKeepaliveLoop() {
+  if (_keepaliveTimer) clearInterval(_keepaliveTimer);
+  _keepaliveTimer = setInterval(() => {
+    if (!licenseManager.isLicensed || checkoutInFlight.size > 0) return;
+    warmAllAccountsSafe({ silent: true }).catch((e) => console.warn('[Snipe/keepalive]', e.message));
+  }, KEEPALIVE_INTERVAL_MS);
+  // Gentle initial check 90s after boot if any account hasn't been verified in >2h
+  setTimeout(() => {
+    if (!licenseManager.isLicensed || checkoutInFlight.size > 0) return;
+    const accts = readState()?.accounts || [];
+    const stale = accts.some((a) => !a.healthCheckedAt || (Date.now() - a.healthCheckedAt) > 2 * 60 * 60 * 1000);
+    if (accts.length && stale) {
+      warmAllAccountsSafe({ silent: true }).catch((e) => console.warn('[Snipe/keepalive]', e.message));
+    }
+  }, 90_000);
+}
+
 ipcMain.handle('accounts:warm', async () => {
   assertLicensed();
-  if (trackingActive) {
-    return { ok: false, error: 'Cannot warm accounts while tracker is active — stop the tracker first.' };
-  }
-  const st = readState();
-  const accounts = st.accounts || [];
-  if (!accounts.length) return { ok: false, error: 'No saved accounts to warm.' };
-  const results = [];
-  for (const account of accounts) {
-    if (!Array.isArray(account.cookies) || !account.cookies.length) {
-      results.push({ id: account.id, name: account.name, ok: false, error: 'No cookies' });
-      continue;
-    }
-    try {
-      const cookieStr = account.cookies.map((c) => `${c.name}=${c.value}`).join('; ');
-      const response = await fetch('https://www.flipkart.com', {
-        method: 'GET',
-        headers: {
-          'User-Agent': WARM_UA,
-          Cookie: cookieStr,
-          Accept: 'text/html,application/xhtml+xml,*/*;q=0.9',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(12000),
-      });
-      // Refresh any Set-Cookie headers back into the account's jar
-      const setCookies = typeof response.headers.getSetCookie === 'function'
-        ? response.headers.getSetCookie() : [];
-      for (const raw of setCookies) {
-        const [pair] = raw.split(';');
-        const eqIdx = pair.indexOf('=');
-        if (eqIdx < 0) continue;
-        const name = pair.slice(0, eqIdx).trim();
-        const value = pair.slice(eqIdx + 1).trim();
-        const existing = account.cookies.find((c) => c.name === name);
-        if (existing) existing.value = value;
-        else account.cookies.push({ name, value, domain: '.flipkart.com', path: '/' });
-      }
-      account.lastWarmedAt = Date.now();
-      results.push({ id: account.id, name: account.name, ok: true, status: response.status });
-    } catch (err) {
-      results.push({ id: account.id, name: account.name, ok: false, error: err.message });
-    }
-    // Small pause between accounts to avoid hammering Flipkart
-    await delay(300);
-  }
-  // Persist refreshed cookies
-  writeState({ ...st, accounts });
-  const ok = results.filter((r) => r.ok).length;
-  emit({ kind: 'info', text: `Account pre-warm complete \u00b7 ${ok}/${accounts.length} sessions refreshed` });
-  return { ok: true, results };
+  return await warmAllAccountsSafe({ silent: false });
 });
 ipcMain.handle('proxy:test', async (_, proxyUrl) => {
   const url = (proxyUrl || readState()?.settings?.pollProxy || '').trim();
@@ -2101,13 +2299,17 @@ ipcMain.handle('targets:launch', async (_, payload) => {
 ipcMain.handle('targets:close', () => {
   trackingActive = false;
   trackingRunId += 1;
+  for (const ctrl of activeLaneControllers.values()) {
+    try { ctrl.abort(); } catch {}
+  }
+  activeLaneControllers.clear();
   for (const win of targetWindows.values()) win.close();
   for (const win of paymentWindows.values()) win.close();
   for (const win of upiWindows.values()) win.close();
   targetWindows.clear();
   paymentWindows.clear();
   upiWindows.clear();
-  paymentReadyProducts.clear();
+  clearProductLocks();
   checkoutInFlight.clear();
   clearLanes();
   emit({ kind: 'warn', text: 'All target and payment lanes stopped' });
@@ -2374,14 +2576,16 @@ ipcMain.handle('accounts:check-plus', async () => {
 });
 
 ipcMain.handle('lanes:stop', (_, jobId) => {
-  // Per-lane cancel of an in-flight checkout requires engine-level abort
-  // support; not wired yet. For now, mark the lane as cancelled in the UI so
-  // the user gets feedback and drop it from the map on next full stop.
   if (!jobId) return { ok: false, error: 'lane id missing' };
   const entry = laneStates.get(jobId);
-  if (!entry) return { ok: false, error: 'lane not found' };
-  updateLane(jobId, { phase: 'error', detail: 'cancel requested (in-flight jobs finish)' });
-  return { ok: true };
+  const ctrl = activeLaneControllers.get(jobId);
+  if (ctrl) {
+    try { ctrl.abort(); } catch {}
+    activeLaneControllers.delete(jobId);
+  }
+  if (!entry && !ctrl) return { ok: false, error: 'lane not found' };
+  updateLane(jobId, { phase: 'error', detail: ctrl ? 'aborting lane…' : 'stopped' });
+  return { ok: true, aborted: Boolean(ctrl) };
 });
 
 app.whenReady().then(async () => {
@@ -2402,12 +2606,21 @@ app.whenReady().then(async () => {
 
   try {
     const initRes = await licenseManager.init((reason) => {
-      cloudSync.stopPeriodicSync();
+      if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
+  cloudSync.stopPeriodicSync();
       mainWindow?.webContents.send('auth:revoked', { reason });
     });
     if (initRes?.ok) {
       cloudSync.startPeriodicSync();
-      setTimeout(() => { cloudSync.syncNow(false).catch(() => {}); }, 2500);
+      startAccountKeepaliveLoop();
+      setTimeout(async () => {
+        try { await cloudSync.syncNow(false); } catch {}
+        if (AUTO_ENGAGE_FLAG && !autoEngageTriggered && !trackingActive && mainWindow && !mainWindow.isDestroyed()) {
+          autoEngageTriggered = true;
+          emit({ kind: 'info', text: 'Auto-engage (--auto-engage) triggering tracker start…' });
+          mainWindow.webContents.send('snipe:menu', { action: 'auto-engage' });
+        }
+      }, 2500);
     }
   } catch (err) {
     console.warn('[License] Initialization error:', err.message);

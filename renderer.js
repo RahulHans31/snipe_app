@@ -108,13 +108,20 @@ function render(){
   renderTargets();
   renderSettings();
   $('account-list').innerHTML = state.accounts.length
-    ? state.accounts.map(a => `<div class="target">
+    ? state.accounts.map(a => {
+        const hBadge = a.health === 'live'
+          ? '<span class="pill-chip" style="border-color:rgba(16,185,129,0.5);color:#10b981;margin-left:6px;">LIVE</span>'
+          : a.health === 'expired'
+            ? '<span class="pill-chip" style="border-color:rgba(239,68,68,0.5);color:#ef4444;margin-left:6px;">EXPIRED</span>'
+            : '';
+        return `<div class="target">
         <div class="target-info">
-          <div class="target-name">${escapeHtml(a.name)}</div>
+          <div class="target-name">${escapeHtml(a.name)}${hBadge}</div>
           <div class="target-url">${a.cookies?.length || 0} cookies · ${a.lastWarmedAt ? `warmed ${Math.round((Date.now() - a.lastWarmedAt) / 60000)}m ago` : 'not warmed'}</div>
         </div>
         <button class="remove account-remove" data-id="${a.id}">REMOVE</button>
-      </div>`).join('')
+      </div>`;
+      }).join('')
     : '<div class="empty">No saved accounts.<br><span class="hint">Use LOGIN VIA OTP for new sessions, or CAPTURE CURRENT to save the browser cookies you already have.</span></div>';
 
   renderLog();
@@ -428,19 +435,48 @@ if($('cards-list'))$('cards-list').addEventListener('click',async e=>{
   await window.snipe.saveState(state);
   renderCards();
 });
-async function addCapturedAccount(source,cookies,name){const cleanName=String(name||'').trim();if(!cleanName){$('error').textContent='Enter an account nickname.';return false}state.accounts.push({id:`acct_${Date.now()}`,name:cleanName,source,cookies,capturedAt:Date.now()});await window.snipe.saveState(state);render();toast(`Account saved: ${cleanName}`);return true;}
+function upsertAccountInState(source, cookies, rawName) {
+  const cleanName = String(rawName || '').trim();
+  const norm = cleanName.toLowerCase();
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const existingIdx = (state.accounts || []).findIndex((a) => String(a?.name || '').trim().toLowerCase() === norm);
+  if (existingIdx >= 0) {
+    const prev = state.accounts[existingIdx];
+    state.accounts[existingIdx] = {
+      ...prev,
+      name: cleanName,
+      source,
+      cookies,
+      capturedAt: nowMs,
+      updatedAt: nowSec,
+    };
+    return { updated: true, account: state.accounts[existingIdx] };
+  }
+  const acct = {
+    id: `acct_${nowMs}_${Math.random().toString(36).slice(2, 10)}`,
+    name: cleanName,
+    source,
+    cookies,
+    capturedAt: nowMs,
+    updatedAt: nowSec,
+  };
+  state.accounts.push(acct);
+  return { updated: false, account: acct };
+}
+async function addCapturedAccount(source,cookies,name){const cleanName=String(name||'').trim();if(!cleanName){$('error').textContent='Enter an account nickname.';return false}const {updated}=upsertAccountInState(source,cookies,cleanName);await window.snipe.saveState(state);render();toast(`Account ${updated?'updated':'saved'}: ${cleanName}`);return true;}
 let accountCaptureSource='current';
 function openAccountForm(source){accountCaptureSource=source;$('account-form').hidden=false;$('cookie-header-field').hidden=source!=='paste';$('account-nickname').value='';$('account-cookie-header').value='';$('account-nickname').focus();}
 function closeAccountForm(){$('account-form').hidden=true;$('account-nickname').value='';$('account-cookie-header').value='';}
 $('capture-account').onclick=()=>openAccountForm('current');
 $('paste-account').onclick=()=>openAccountForm('paste');
-if($('warm-accounts-btn')){$('warm-accounts-btn').onclick=async()=>{const btn=$('warm-accounts-btn');const status=$('warm-status');if(!state.accounts?.length){status.textContent='No saved accounts to warm.';status.style.color='var(--err)';return;}btn.disabled=true;status.style.color='var(--ok)';status.textContent=`Warming ${state.accounts.length} account${state.accounts.length===1?'':'s'}…`;const r=await window.snipe.warmAccounts();btn.disabled=false;if(!r?.ok){status.textContent=r?.error||'Warm failed.';status.style.color='var(--err)';return;}const ok=r.results?.filter(x=>x.ok).length??0;status.textContent=`✓ ${ok}/${r.results?.length??0} sessions refreshed`;status.style.color='var(--ok)';const st=await window.snipe.getState();state.accounts=st.accounts||[];render();setTimeout(()=>{status.textContent='';},6000);};};
+if($('warm-accounts-btn')){$('warm-accounts-btn').onclick=async()=>{const btn=$('warm-accounts-btn');const status=$('warm-status');if(!state.accounts?.length){status.textContent='No saved accounts to warm.';status.style.color='var(--err)';return;}btn.disabled=true;status.style.color='var(--ok)';status.textContent=`Checking & warming ${state.accounts.length} account${state.accounts.length===1?'':'s'}…`;const r=await window.snipe.warmAccounts();btn.disabled=false;if(!r?.ok){status.textContent=r?.error||'Warm failed.';status.style.color='var(--err)';return;}const live=r.liveCount??r.results?.filter(x=>x.ok).length??0;const exp=r.expiredCount??0;status.textContent=`✓ ${live} LIVE · ${exp} EXPIRED`;status.style.color=exp>0?'var(--accent)':'var(--ok)';const st=await window.snipe.getState();state.accounts=st.accounts||[];render();setTimeout(()=>{status.textContent='';},8000);};};
 if($('check-plus-btn')){
   let _plusResults=null;
   const TIER_COLOR={'Normal':'var(--muted,#888)','Plus':'#2a55e5','Gold':'#b8860b','Black':'#333','Expired':'var(--err)'};
   $('check-plus-btn').onclick=async()=>{
     const btn=$('check-plus-btn');const wrap=$('plus-results-wrap');const summary=$('plus-results-summary');const table=$('plus-results-table');
-    if(!state.accounts?.length){toast('No saved accounts.',err);return;}
+    if(!state.accounts?.length){toast('No saved accounts.','err');return;}
     btn.disabled=true;summary.textContent=`Checking ${state.accounts.length} accounts…`;wrap.hidden=false;table.innerHTML='';
     const r=await window.snipe.checkPlusTiers();
     btn.disabled=false;
@@ -544,7 +580,7 @@ $('batch-verify-btn').onclick=async()=>{
     if(r.ok){
       const nicknameEl=document.querySelector(`.batch-nickname[data-id="${r.id}"]`);
       const nickname=(nicknameEl?.value||'').trim()||item.nickname||`Account ${state.accounts.length+1}`;
-      state.accounts.push({id:`acct_${Date.now()}_${Math.random().toString(36).slice(2)}`,name:nickname,source:'batch-otp',cookies:r.cookies,capturedAt:Date.now()});
+      upsertAccountInState('batch-otp',r.cookies,nickname);
       item.status='ok';saved++;
     }else{item.status='err';item.error=r.error||'failed';}
   }
@@ -672,6 +708,16 @@ document.addEventListener('keydown',e=>{
 window.snipe.onMenuAction?.(({action})=>{
   if(action==='engage-toggle')toggleEngage();
   else if(action==='stop-all'){if(engaged)toggleEngage();}
+  else if(action==='auto-engage'){
+    if(engaged)return;
+    let tries=0;
+    const tryEngage=()=>{
+      if(engaged)return;
+      if((state.targets||[]).some(t=>t.active)){toggleEngage();return;}
+      if(++tries<20)setTimeout(tryEngage,500);
+    };
+    tryEngage();
+  }
   else if(action==='import')$('import-data').click();
   else if(action==='export')$('export-data').click();
 });
