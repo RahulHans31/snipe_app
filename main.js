@@ -1830,6 +1830,19 @@ ipcMain.handle('sync:now', async (_, { forceFull } = {}) => {
   assertLicensed();
   return await cloudSync.syncNow(Boolean(forceFull));
 });
+ipcMain.handle('sync:import-fksuite', async () => {
+  assertLicensed();
+  const res = await cloudSync.importFromTheFkSuite();
+  if (res?.ok) {
+    emit({
+      kind: 'ok',
+      text: `TheFkSuite Cloud sync · +${res.added} added · ${res.updated} refreshed · ${res.totalSnipeAccounts} total accounts`,
+    });
+  } else if (res?.error) {
+    emit({ kind: 'err', text: `TheFkSuite import failed · ${res.error}` });
+  }
+  return res;
+});
 
 ipcMain.handle('app:check-update', async () => {
   const currentVersion = app.getVersion();

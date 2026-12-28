@@ -57,6 +57,8 @@ class CloudSync {
       lastError: '',
       hashes: {},
       tombstones: {},
+      targetTombstones: {},
+      knownTargetKeys: [],
       sectionUpdatedAt: {},
       knownAccountKeys: {}, // stableKey -> item_id
     };
@@ -146,7 +148,36 @@ class CloudSync {
     );
   }
 
-  /** Detect deleted accounts compared to last synced snapshot and record tombstones. */
+  _targetStableKey(t) {
+    const pid = String(t?.productId || '').trim().toUpperCase();
+    if (pid) return `pid:${pid}`;
+    const lid = String(t?.listingId || '').trim().toUpperCase();
+    if (lid) return `lid:${lid}`;
+    const url = String(t?.url || '').trim();
+    if (url) return `url:${url}`;
+    return String(t?.id || '').trim();
+  }
+
+  _dedupeTargets(targets) {
+    const map = new Map();
+    for (const t of (Array.isArray(targets) ? targets : [])) {
+      if (!t || typeof t !== 'object') continue;
+      const k = this._targetStableKey(t);
+      if (!k) continue;
+      const prev = map.get(k);
+      if (!prev) {
+        map.set(k, t);
+      } else {
+        const prevTs = Number(prev.updatedAt || prev.addedAt || 0);
+        const curTs = Number(t.updatedAt || t.addedAt || 0);
+        const better = curTs > prevTs || (!prev.active && t.active) || (!prev.maxPrice && t.maxPrice);
+        if (better) map.set(k, t);
+      }
+    }
+    return Array.from(map.values());
+  }
+
+  /** Detect deleted accounts and targets compared to last synced snapshot and record tombstones. */
   recordLocalStateSaved(state) {
     if (!this._licenseManager?.isLicensed) return;
     const meta = this._loadMeta();
@@ -165,6 +196,26 @@ class CloudSync {
         changed = true;
       }
     }
+    // Track per-target deletions so multi-device target merge never resurrects deleted targets
+    const curTargetKeys = new Set();
+    for (const t of (state?.targets || [])) {
+      const tk = this._targetStableKey(t);
+      if (tk) {
+        curTargetKeys.add(tk);
+        if (meta.targetTombstones?.[tk]) {
+          delete meta.targetTombstones[tk];
+          changed = true;
+        }
+      }
+    }
+    for (const prevTk of (meta.knownTargetKeys || [])) {
+      if (!curTargetKeys.has(prevTk)) {
+        meta.targetTombstones = meta.targetTombstones || {};
+        meta.targetTombstones[prevTk] = now;
+        changed = true;
+      }
+    }
+    meta.knownTargetKeys = Array.from(curTargetKeys);
     if (changed) this._saveMeta(meta);
     this.scheduleDebouncedPush();
   }
@@ -195,14 +246,23 @@ class CloudSync {
       items.push({ itemId: 'snipe:settings', kind: 'snipe_setting', payload: { settings: state.settings, updatedAt: ts }, updatedAt: ts, hash });
     }
 
-    // 3. Targets
-    if (Array.isArray(state.targets) && state.targets.length > 0) {
-      const hash = this._hashObj(state.targets);
+    // 3. Targets (deduped + includes per-target tombstones for safe multi-device merge)
+    if (Array.isArray(state.targets) && (state.targets.length > 0 || Object.keys(meta.targetTombstones || {}).length > 0)) {
+      const dedupedTargets = this._dedupeTargets(state.targets);
+      const tTombs = meta.targetTombstones || {};
+      const hash = this._hashObj({ targets: dedupedTargets, targetTombstones: tTombs });
       const ts = meta.hashes['snipe:targets'] === hash
         ? Number(meta.sectionUpdatedAt['snipe:targets'] || now)
         : now;
       meta.sectionUpdatedAt['snipe:targets'] = ts;
-      items.push({ itemId: 'snipe:targets', kind: 'snipe_target', payload: { targets: state.targets, updatedAt: ts }, updatedAt: ts, hash });
+      meta.knownTargetKeys = dedupedTargets.map((t) => this._targetStableKey(t)).filter(Boolean);
+      items.push({
+        itemId: 'snipe:targets',
+        kind: 'snipe_target',
+        payload: { targets: dedupedTargets, targetTombstones: tTombs, updatedAt: ts },
+        updatedAt: ts,
+        hash,
+      });
     }
 
     // 4. Cards (E2EE encrypted PAN + CVV!)
@@ -271,11 +331,20 @@ class CloudSync {
       const cleanAcct = { ...payload };
       delete cleanAcct._stableKey;
       state.accounts = state.accounts || [];
-      const idx = state.accounts.findIndex((a) => this._accountStableKey(a) === sk);
+      let idx = state.accounts.findIndex((a) => this._accountStableKey(a) === sk);
+      // Fallback match by normalized name to prevent duplicate entries when re-logged via batch-otp
+      if (idx < 0 && cleanAcct.name) {
+        const normName = String(cleanAcct.name).trim().toLowerCase();
+        idx = state.accounts.findIndex((a) => String(a?.name || '').trim().toLowerCase() === normName);
+      }
       const ts = Number(cleanAcct.updatedAt || remoteTs);
       if (idx >= 0) {
-        const localTs = Number(state.accounts[idx].updatedAt || state.accounts[idx].savedAt || 0);
+        const prev = state.accounts[idx];
+        const localTs = Number(prev.updatedAt || prev.savedAt || 0);
         if (localTs > ts) return false;
+        if (!cleanAcct.lastAddressId && prev.lastAddressId) {
+          cleanAcct.lastAddressId = prev.lastAddressId;
+        }
         state.accounts[idx] = cleanAcct;
       } else {
         state.accounts.push(cleanAcct);
@@ -298,10 +367,63 @@ class CloudSync {
 
     if (kind === 'snipe_target' && Array.isArray(payload.targets)) {
       const localTs = Number(meta.sectionUpdatedAt['snipe:targets'] || 0);
-      if ((state.targets || []).length > 0 && localTs > remoteTs) return false;
-      state.targets = payload.targets;
-      meta.sectionUpdatedAt['snipe:targets'] = remoteTs;
-      meta.hashes['snipe:targets'] = this._hashObj(state.targets);
+      const remoteTargets = this._dedupeTargets(payload.targets);
+      const remoteTombs = (payload.targetTombstones && typeof payload.targetTombstones === 'object') ? payload.targetTombstones : {};
+      const localTombs = (meta.targetTombstones && typeof meta.targetTombstones === 'object') ? meta.targetTombstones : {};
+
+      // Explicit remote wipe (e.g. account cleanup pushed targets: [] with newer timestamp)
+      if (remoteTargets.length === 0 && remoteTs > localTs) {
+        state.targets = [];
+        meta.targetTombstones = { ...localTombs, ...remoteTombs };
+        meta.knownTargetKeys = [];
+        meta.sectionUpdatedAt['snipe:targets'] = remoteTs;
+        meta.hashes['snipe:targets'] = this._hashObj({ targets: [], targetTombstones: meta.targetTombstones });
+        return true;
+      }
+
+      // Merge local + remote targets by productId/listingId so concurrent multi-device edits don't clobber each other
+      const mergedTombs = { ...localTombs };
+      for (const [tk, delTs] of Object.entries(remoteTombs)) {
+        mergedTombs[tk] = Math.max(Number(mergedTombs[tk] || 0), Number(delTs || 0));
+      }
+
+      const localTargets = this._dedupeTargets(state.targets || []);
+      const lastSync = Number(meta.lastSyncAt || 0);
+      const mergedMap = new Map();
+
+      // Start with remote targets (skip if tombstoned more recently than remoteTs)
+      for (const rt of remoteTargets) {
+        const tk = this._targetStableKey(rt);
+        if (!tk) continue;
+        const delTs = Number(mergedTombs[tk] || 0);
+        const rtTs = Number(rt.updatedAt || (rt.addedAt ? Math.floor(rt.addedAt / 1000) : 0) || remoteTs);
+        if (delTs > rtTs && delTs > remoteTs) continue;
+        mergedMap.set(tk, rt);
+      }
+
+      // Preserve local targets that were added/modified locally since lastSync (or when localTs >= remoteTs)
+      for (const lt of localTargets) {
+        const tk = this._targetStableKey(lt);
+        if (!tk) continue;
+        const delTs = Number(mergedTombs[tk] || 0);
+        const ltTs = Number(lt.updatedAt || (lt.addedAt ? Math.floor(lt.addedAt / 1000) : 0) || localTs);
+        if (delTs >= ltTs && delTs > 0) continue; // deleted remotely
+        if (!mergedMap.has(tk)) {
+          // Keep if brand new local addition after lastSync (or if local is newer than remote)
+          if (ltTs > lastSync || localTs > remoteTs) {
+            mergedMap.set(tk, lt);
+          }
+        } else if (localTs > remoteTs) {
+          mergedMap.set(tk, lt);
+        }
+      }
+
+      const mergedTargets = Array.from(mergedMap.values());
+      state.targets = mergedTargets;
+      meta.targetTombstones = mergedTombs;
+      meta.knownTargetKeys = mergedTargets.map((t) => this._targetStableKey(t)).filter(Boolean);
+      meta.sectionUpdatedAt['snipe:targets'] = Math.max(localTs, remoteTs);
+      meta.hashes['snipe:targets'] = this._hashObj({ targets: mergedTargets, targetTombstones: mergedTombs });
       return true;
     }
 
@@ -464,6 +586,208 @@ class CloudSync {
       meta.lastError = String(err.message || err).slice(0, 200);
       this._saveMeta(meta);
       return { ok: false, error: meta.lastError };
+    } finally {
+      this._syncInFlight = false;
+    }
+  }
+
+  _fkCookiesToSnipeArray(cookiesObj) {
+    if (!cookiesObj) return [];
+    const expTs = Math.floor(Date.now() / 1000) + 180 * 86400;
+    const httpOnlySet = new Set(['at', 'rt', 'SN', 'S', 'ULSN', 'K-ACTION']);
+    if (Array.isArray(cookiesObj)) {
+      return cookiesObj
+        .filter((c) => c && c.name && c.value != null && c.value !== '')
+        .map((c) => ({
+          name: String(c.name),
+          value: String(c.value),
+          domain: c.domain || '.flipkart.com',
+          path: c.path || '/',
+          secure: c.secure !== false,
+          httpOnly: Boolean(c.httpOnly ?? httpOnlySet.has(String(c.name))),
+          expirationDate: c.expirationDate || expTs,
+        }));
+    }
+    if (typeof cookiesObj !== 'object') return [];
+    const out = [];
+    for (const [cname, cval] of Object.entries(cookiesObj)) {
+      if (!cname || cval == null || cval === '') continue;
+      out.push({
+        name: String(cname),
+        value: String(cval),
+        domain: '.flipkart.com',
+        path: '/',
+        secure: true,
+        httpOnly: httpOnlySet.has(String(cname)),
+        expirationDate: expTs,
+      });
+    }
+    return out;
+  }
+
+  _normPhone(v) {
+    const d = String(v || '').replace(/\D/g, '');
+    return d.length >= 10 ? d.slice(-10) : '';
+  }
+
+  _cookieVal(cookies, key) {
+    if (!Array.isArray(cookies)) return '';
+    const hit = cookies.find((c) => c?.name === key && c?.value);
+    return hit ? String(hit.value).trim() : '';
+  }
+
+  /**
+   * Pull all TheFkSuite Flipkart accounts (kind === 'account') from the user's shared
+   * Zero-Knowledge E2EE Cloud Vault, decrypt locally with the same PBKDF2/AES-256-GCM key,
+   * convert cookie dicts to Snipe format, smart-dedupe/refresh into state.accounts,
+   * and push the merged Snipe accounts to cloud sync.
+   */
+  async importFromTheFkSuite() {
+    if (!this._licenseManager || !this._readState || !this._writeState) {
+      return { ok: false, error: 'CloudSync not configured' };
+    }
+    if (this._syncInFlight) {
+      return { ok: false, error: 'Cloud sync is currently busy — try again in a few seconds.' };
+    }
+    this._syncInFlight = true;
+    try {
+      let creds = await this._licenseManager.getSyncCredentials(false);
+      if (!creds) {
+        return { ok: false, error: 'Sign in with your TheFkSuite / Snipe account first.' };
+      }
+      const rawKey = this._rawKey(creds.syncKey);
+      const doPull = async () => {
+        let resp = await fetch(`${creds.apiBase}/sync/pull?since_rev=0`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${creds.accessToken}` },
+          signal: AbortSignal.timeout(25000),
+        });
+        if (resp.status === 401) {
+          creds = await this._licenseManager.getSyncCredentials(true);
+          if (!creds) return resp;
+          resp = await fetch(`${creds.apiBase}/sync/pull?since_rev=0`, {
+            method: 'GET',
+            headers: { Authorization: `Bearer ${creds.accessToken}` },
+            signal: AbortSignal.timeout(25000),
+          });
+        }
+        return resp;
+      };
+
+      const rPull = await doPull();
+      if (!rPull.ok) {
+        return { ok: false, error: `Cloud pull failed (HTTP ${rPull.status})` };
+      }
+      const pullData = await rPull.json();
+      const fkItems = (pullData.items || []).filter((it) => !it.deleted && String(it.kind || '') === 'account');
+
+      const state = structuredClone(this._readState());
+      state.accounts = Array.isArray(state.accounts) ? state.accounts : [];
+      const maxAccounts = Number(this._licenseManager.maxAccounts || 5);
+
+      let foundInFkSuite = 0;
+      let added = 0;
+      let updated = 0;
+      let unchanged = 0;
+      let skippedNoCookies = 0;
+      let quotaSkipped = 0;
+
+      for (const remote of fkItems) {
+        const itemId = String(remote.item_id || '');
+        const payload = this._decryptItem(rawKey, itemId, String(remote.ciphertext || ''));
+        if (!payload) continue;
+        foundInFkSuite++;
+
+        const cookieArr = this._fkCookiesToSnipeArray(payload.cookies);
+        const hasAt = cookieArr.some((c) => c.name === 'at' && c.value.length >= 10);
+        if (!cookieArr.length || !hasAt) {
+          skippedNoCookies++;
+          continue;
+        }
+
+        const phoneRaw = String(payload.phone || '').trim();
+        const emailRaw = String(payload.email || '').trim().toLowerCase();
+        const labelRaw = String(payload.label || '').trim();
+        const displayName = labelRaw || phoneRaw || emailRaw || `FK-${itemId.slice(-6)}`;
+        const normPhone = this._normPhone(phoneRaw || labelRaw);
+        const normName = displayName.toLowerCase();
+        const fkSn = this._cookieVal(cookieArr, 'SN');
+        const fkUd = this._cookieVal(cookieArr, 'ud');
+        const fkUpdatedAt = Number(payload.updated_at || remote.client_updated_at || Math.floor(Date.now() / 1000));
+
+        // Match existing Snipe account by phone, email, normalized name, or Flipkart SN/ud user cookie
+        const existingIdx = state.accounts.findIndex((a) => {
+          if (!a) return false;
+          if (normPhone && (this._normPhone(a.phone) === normPhone || this._normPhone(a.name) === normPhone)) return true;
+          if (emailRaw && (String(a.email || '').trim().toLowerCase() === emailRaw || String(a.name || '').trim().toLowerCase() === emailRaw)) return true;
+          if (normName && String(a.name || '').trim().toLowerCase() === normName) return true;
+          if (fkSn && fkSn.length >= 12 && this._cookieVal(a.cookies, 'SN') === fkSn) return true;
+          if (fkUd && fkUd.length >= 8 && this._cookieVal(a.cookies, 'ud') === fkUd) return true;
+          return false;
+        });
+
+        if (existingIdx >= 0) {
+          const prev = state.accounts[existingIdx];
+          const prevAt = this._cookieVal(prev.cookies, 'at');
+          const prevTs = Number(prev.updatedAt || Math.floor(Number(prev.capturedAt || 0) / 1000) || 0);
+          const shouldRefreshCookies = !prevAt || prev.health === 'expired' || fkUpdatedAt > prevTs || cookieArr.length > (prev.cookies?.length || 0);
+          if (shouldRefreshCookies) {
+            state.accounts[existingIdx] = {
+              ...prev,
+              name: prev.name || displayName,
+              phone: prev.phone || phoneRaw || undefined,
+              email: prev.email || emailRaw || undefined,
+              cookies: cookieArr,
+              health: prev.health === 'expired' ? 'unknown' : prev.health,
+              updatedAt: Math.max(fkUpdatedAt, Math.floor(Date.now() / 1000)),
+            };
+            updated++;
+          } else {
+            unchanged++;
+          }
+        } else {
+          if (state.accounts.length >= maxAccounts) {
+            quotaSkipped++;
+            continue;
+          }
+          const cleanId = `fk_${itemId.replace(/[^a-zA-Z0-9]/g, '').slice(-16) || Date.now().toString(36)}`;
+          state.accounts.push({
+            id: cleanId,
+            name: displayName,
+            ...(phoneRaw ? { phone: phoneRaw } : {}),
+            ...(emailRaw ? { email: emailRaw } : {}),
+            source: 'thefksuite-cloud',
+            cookies: cookieArr,
+            capturedAt: Date.now(),
+            updatedAt: Math.max(fkUpdatedAt, Math.floor(Date.now() / 1000)),
+          });
+          added++;
+        }
+      }
+
+      if (added > 0 || updated > 0) {
+        this._writeState(state);
+        if (typeof this._onRemoteApplied === 'function') this._onRemoteApplied(state);
+      }
+
+      // Release lock before pushing merged Snipe accounts to cloud sync
+      this._syncInFlight = false;
+      if (added > 0 || updated > 0) {
+        try { await this.syncNow(false); } catch {}
+      }
+
+      return {
+        ok: true,
+        foundInFkSuite,
+        added,
+        updated,
+        unchanged,
+        skippedNoCookies,
+        quotaSkipped,
+        totalSnipeAccounts: state.accounts.length,
+      };
+    } catch (err) {
+      return { ok: false, error: String(err.message || err) };
     } finally {
       this._syncInFlight = false;
     }
