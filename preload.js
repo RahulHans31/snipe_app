@@ -69,6 +69,7 @@ contextBridge.exposeInMainWorld('snipe', {
   syncNow: (forceFull = false) => ipcRenderer.invoke('sync:now', { forceFull }),
   importFromTheFkSuite: () => ipcRenderer.invoke('sync:import-fksuite'),
   checkUpdate: () => ipcRenderer.invoke('app:check-update'),
+  installUpdate: (opts) => ipcRenderer.invoke('app:install-update', opts),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   billingCreateOrder: (sku) => ipcRenderer.invoke('billing:create-order', { sku }),
   billingVerify: (payload) => ipcRenderer.invoke('billing:verify', payload),

@@ -1,7 +1,11 @@
 const { app, BrowserWindow, ipcMain, session, shell, dialog, safeStorage, Menu, Tray, nativeImage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const os = require('node:os');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { pipeline } = require('node:stream/promises');
+const { Readable } = require('node:stream');
 const licenseManager = require('./auth/licenseManager');
 const cloudSync = require('./auth/cloudSync');
 
@@ -1847,6 +1851,216 @@ ipcMain.handle('sync:import-fksuite', async () => {
   return res;
 });
 
+let _selfUpdateInFlight = false;
+const RESUME_AFTER_UPDATE_FILE = path.join(profileRoot, '.resume-tracking-after-update');
+
+function compareSemver(a, b) {
+  const pa = String(a || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+function isTrustedUpdateUrl(url) {
+  return typeof url === 'string' && /^https:\/\/rknl\.in\/snipe\/downloads\/[a-zA-Z0-9._-]+\.(exe|dmg)$/i.test(url.trim());
+}
+
+async function performSelfUpdate(opts = {}, { cmdId = 0 } = {}) {
+  if (_selfUpdateInFlight) {
+    return { ok: false, status: 'skipped', message: 'Self-update already in progress' };
+  }
+  if (!app.isPackaged && !opts.allowDev) {
+    return { ok: false, status: 'skipped', message: 'Skipped self-update in dev/unpackaged mode' };
+  }
+  _selfUpdateInFlight = true;
+  const currentVersion = app.getVersion();
+  const isMac = process.platform === 'darwin';
+  const isWin = process.platform === 'win32';
+  const isArm = process.arch === 'arm64';
+
+  try {
+    if (!isWin && !isMac) {
+      return { ok: false, status: 'error', message: `Unsupported platform: ${process.platform}` };
+    }
+
+    // 1. Resolve target version, trusted download URL, and optional SHA-256
+    let latestVersion = String(opts.version || '').trim();
+    let downloadUrl = String(opts.url || '').trim();
+    let expectedSha = String(opts.sha256 || '').trim().toLowerCase();
+    const force = Boolean(opts.force);
+
+    if (!downloadUrl) {
+      const vResp = await fetch('https://rknl.in/snipe/version.json', {
+        headers: { 'Cache-Control': 'no-cache' },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!vResp.ok) throw new Error(`version.json HTTP ${vResp.status}`);
+      const vData = await vResp.json();
+      latestVersion = String(vData.latest_version || vData.version || '').trim();
+      if (isMac) {
+        downloadUrl = isArm ? (vData.mac_arm64_url || vData.mac_url || '') : (vData.mac_x64_url || vData.mac_url || '');
+        expectedSha = String((isArm ? vData.mac_arm64_sha256 : vData.mac_x64_sha256) || '').trim().toLowerCase();
+      } else {
+        downloadUrl = vData.win_url || vData.windows_url || vData.download_url || '';
+        expectedSha = String(vData.win_sha256 || '').trim().toLowerCase();
+      }
+    }
+
+    if (latestVersion && !force && compareSemver(latestVersion, currentVersion) <= 0) {
+      return { ok: true, status: 'ok', skipped: true, message: `Already on latest v${currentVersion}` };
+    }
+    if (!isTrustedUpdateUrl(downloadUrl)) {
+      throw new Error(`Untrusted update URL rejected: ${downloadUrl || '(empty)'}`);
+    }
+
+    const verLabel = latestVersion || 'latest';
+    emit({ kind: 'info', text: `[Remote Update] Downloading Snipe Desktop v${verLabel}…` });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('snipe:remote-toast', { message: `⬇ Downloading Snipe Desktop v${verLabel}…`, kind: 'info' });
+    }
+
+    // 2. Stream download to temp directory & compute SHA-256
+    const ext = isMac ? '.dmg' : '.exe';
+    const safeVer = verLabel.replace(/[^0-9A-Za-z._-]/g, '_');
+    const installerPath = path.join(os.tmpdir(), `Snipe-Update-${safeVer}-${Date.now()}${ext}`);
+    const dlResp = await fetch(downloadUrl, {
+      headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(300000),
+    });
+    if (!dlResp.ok || !dlResp.body) {
+      throw new Error(`Installer download failed (HTTP ${dlResp.status})`);
+    }
+
+    const hash = crypto.createHash('sha256');
+    let downloadedBytes = 0;
+    const outStream = fs.createWriteStream(installerPath);
+    const reader = Readable.fromWeb(dlResp.body);
+    reader.on('data', (chunk) => {
+      hash.update(chunk);
+      downloadedBytes += chunk.length;
+    });
+    await pipeline(reader, outStream);
+
+    if (downloadedBytes < 20 * 1024 * 1024) {
+      try { fs.unlinkSync(installerPath); } catch {}
+      throw new Error(`Downloaded installer too small (${(downloadedBytes / 1048576).toFixed(2)} MB)`);
+    }
+    const actualSha = hash.digest('hex').toLowerCase();
+    if (expectedSha && actualSha !== expectedSha) {
+      try { fs.unlinkSync(installerPath); } catch {}
+      throw new Error(`SHA-256 mismatch (expected ${expectedSha.slice(0, 12)}, got ${actualSha.slice(0, 12)})`);
+    }
+
+    // 3. Preserve tracking auto-resume flag across restart
+    const wasTracking = Boolean(trackingActive);
+    if (wasTracking) {
+      try {
+        fs.writeFileSync(RESUME_AFTER_UPDATE_FILE, JSON.stringify({ ts: Date.now(), from: currentVersion, to: verLabel }), 'utf8');
+      } catch {}
+    }
+
+    // 4. ACK command BEFORE stopping & exiting so Live Fleet shows instant confirmation
+    const ackMsg = `Downloaded v${verLabel} (${(downloadedBytes / 1048576).toFixed(1)} MB) — installing & restarting${wasTracking ? ' (will auto-resume tracker)' : ''}`;
+    if (cmdId > 0) {
+      await licenseManager.ackCommand(cmdId, 'ok', ackMsg).catch(() => {});
+    }
+    emit({ kind: 'ok', text: `[Remote Update] ${ackMsg}` });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('snipe:remote-toast', { message: `🚀 Installing v${verLabel} & restarting…`, kind: 'ok' });
+    }
+
+    // 5. Stop lanes cleanly & flush state
+    stopAllTrackingAndLanes(`[Remote Update] Applying v${verLabel}…`);
+    stopFleetPulseLoop();
+    if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
+    cloudSync.stopPeriodicSync();
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    flushStateNow();
+
+    // 6. Spawn detached platform installer + auto-relaunch helper
+    const exePath = process.execPath;
+    if (isWin) {
+      const isPerMachine = /^([a-z]:\\program files)/i.test(exePath);
+      const nsisArgs = isPerMachine ? '/allusers /S' : '/S';
+      const relaunchArgs = wasTracking ? '--auto-engage' : '';
+      const escPs = (s) => String(s).replace(/'/g, "''");
+      const psScriptPath = path.join(os.tmpdir(), `snipe-apply-update-${Date.now()}.ps1`);
+      const psScript = [
+        '$ErrorActionPreference = "Continue"',
+        'Start-Sleep -Seconds 2',
+        `$installer = '${escPs(installerPath)}'`,
+        `$exePath = '${escPs(exePath)}'`,
+        `$nsisArgs = '${nsisArgs}'`,
+        `$relaunchArgs = '${relaunchArgs}'`,
+        `$needElev = ${isPerMachine ? '$true' : '$false'}`,
+        '$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)',
+        'try {',
+        '  if ($needElev -and -not $isAdmin) {',
+        '    Start-Process -FilePath $installer -ArgumentList $nsisArgs -Verb RunAs -Wait',
+        '  } else {',
+        '    Start-Process -FilePath $installer -ArgumentList $nsisArgs -Wait',
+        '  }',
+        '  Start-Sleep -Seconds 1',
+        '  if (Test-Path $exePath) {',
+        '    if ($relaunchArgs) { Start-Process -FilePath $exePath -ArgumentList $relaunchArgs } else { Start-Process -FilePath $exePath }',
+        '  }',
+        '} finally {',
+        '  Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue',
+        '  Remove-Item -Path $PSCommandPath -Force -ErrorAction SilentlyContinue',
+        '}',
+      ].join('\r\n');
+      fs.writeFileSync(psScriptPath, psScript, 'utf8');
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', psScriptPath],
+        { detached: true, stdio: 'ignore', windowsHide: true },
+      );
+      child.unref();
+    } else if (isMac) {
+      const m = exePath.match(/^(.*\.app)\/Contents\/MacOS\//);
+      const appBundle = m ? m[1] : '/Applications/Snipe Desktop.app';
+      const shPath = path.join(os.tmpdir(), `snipe-apply-update-${Date.now()}.sh`);
+      const q = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+      const shScript = [
+        '#!/bin/sh',
+        'sleep 2',
+        `DMG=${q(installerPath)}`,
+        `APP_BUNDLE=${q(appBundle)}`,
+        `MNT="/tmp/snipe_upd_mnt_$$"`,
+        'mkdir -p "$MNT"',
+        'hdiutil attach "$DMG" -nobrowse -quiet -mountpoint "$MNT" || exit 1',
+        'SRC_APP=$(find "$MNT" -maxdepth 2 -name "*.app" | head -n 1)',
+        'if [ -n "$SRC_APP" ]; then',
+        '  rm -rf "$APP_BUNDLE"',
+        '  ditto "$SRC_APP" "$APP_BUNDLE"',
+        '  xattr -dr com.apple.quarantine "$APP_BUNDLE" 2>/dev/null || true',
+        'fi',
+        'hdiutil detach "$MNT" -quiet 2>/dev/null || true',
+        'rmdir "$MNT" 2>/dev/null || true',
+        'rm -f "$DMG"',
+        wasTracking ? 'open -a "$APP_BUNDLE" --args --auto-engage' : 'open -a "$APP_BUNDLE"',
+        'rm -f "$0"',
+      ].join('\n');
+      fs.writeFileSync(shPath, shScript, { encoding: 'utf8', mode: 0o755 });
+      const child = spawn('/bin/sh', [shPath], { detached: true, stdio: 'ignore' });
+      child.unref();
+    }
+
+    isQuitting = true;
+    setTimeout(() => app.exit(0), 500);
+    return { ok: true, status: 'ok', exited: true, message: ackMsg };
+  } catch (err) {
+    _selfUpdateInFlight = false;
+    return { ok: false, status: 'error', message: err?.message || String(err) };
+  }
+}
+
+ipcMain.handle('app:install-update', async (_, opts = {}) => {
+  return await performSelfUpdate(opts || {});
+});
+
 ipcMain.handle('app:check-update', async () => {
   const currentVersion = app.getVersion();
   const isMac = process.platform === 'darwin';
@@ -2524,6 +2738,11 @@ async function executeRemoteCommand(cmdObj) {
         mainWindow.webContents.send('auth:revoked', { reason: 'Signed out remotely by Owner.' });
       }
       return;
+    } else if (cmd === 'self_update') {
+      const updRes = await performSelfUpdate(payload, { cmdId: id });
+      if (updRes.exited) return; // already ACKed before exit
+      status = updRes.status || (updRes.ok ? 'ok' : 'error');
+      resultText = updRes.message || (updRes.ok ? 'Updated' : 'Self-update failed');
     } else if (cmd === 'kill_app') {
       await licenseManager.ackCommand(id, 'ok', 'Exiting app remotely');
       stopAllTrackingAndLanes('[Owner Remote] Shutting down app');
@@ -2934,9 +3153,24 @@ app.whenReady().then(async () => {
       setTimeout(async () => {
         try { await cloudSync.syncNow(false); } catch {}
         pushRemoteBannerToUi();
-        if (AUTO_ENGAGE_FLAG && !autoEngageTriggered && !trackingActive && mainWindow && !mainWindow.isDestroyed()) {
+        let shouldResumeAfterUpdate = false;
+        try {
+          if (fs.existsSync(RESUME_AFTER_UPDATE_FILE)) {
+            const rawMarker = JSON.parse(fs.readFileSync(RESUME_AFTER_UPDATE_FILE, 'utf8') || '{}');
+            fs.unlinkSync(RESUME_AFTER_UPDATE_FILE);
+            if (Date.now() - Number(rawMarker.ts || 0) < 10 * 60 * 1000) {
+              shouldResumeAfterUpdate = true;
+            }
+          }
+        } catch {}
+        if ((AUTO_ENGAGE_FLAG || shouldResumeAfterUpdate) && !autoEngageTriggered && !trackingActive && mainWindow && !mainWindow.isDestroyed()) {
           autoEngageTriggered = true;
-          emit({ kind: 'info', text: 'Auto-engage (--auto-engage) triggering tracker start…' });
+          emit({
+            kind: 'ok',
+            text: shouldResumeAfterUpdate
+              ? `[Auto-Update] Updated to v${app.getVersion()} · Resuming tracker automatically…`
+              : 'Auto-engage (--auto-engage) triggering tracker start…',
+          });
           mainWindow.webContents.send('snipe:menu', { action: 'auto-engage' });
         }
       }, 2500);
