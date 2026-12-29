@@ -81,5 +81,15 @@ contextBridge.exposeInMainWorld('snipe', {
     const handler = (_, payload) => callback(payload);
     ipcRenderer.on('auth:revoked', handler);
     return () => ipcRenderer.removeListener('auth:revoked', handler);
+  },
+  onRemoteBanner: (callback) => {
+    const handler = (_, payload) => callback(payload);
+    ipcRenderer.on('snipe:remote-banner', handler);
+    return () => ipcRenderer.removeListener('snipe:remote-banner', handler);
+  },
+  onRemoteToast: (callback) => {
+    const handler = (_, payload) => callback(payload);
+    ipcRenderer.on('snipe:remote-toast', handler);
+    return () => ipcRenderer.removeListener('snipe:remote-toast', handler);
   }
 });

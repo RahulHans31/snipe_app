@@ -708,19 +708,80 @@ document.addEventListener('keydown',e=>{
 });
 window.snipe.onMenuAction?.(({action})=>{
   if(action==='engage-toggle')toggleEngage();
-  else if(action==='stop-all'){if(engaged)toggleEngage();}
-  else if(action==='auto-engage'){
+  else if(action==='stop-all'||action==='remote-stop'){
+    if(engaged){
+      engaged=false;
+      $('status').textContent='STANDBY';
+      $('status').classList.remove('engaged');
+      $('engage').textContent='ENGAGE';
+      $('engage').classList.remove('engaged');
+      if(action==='stop-all')window.snipe.stop().catch(()=>{});
+    }
+  }
+  else if(action==='auto-engage'||action==='remote-start'){
     if(engaged)return;
     let tries=0;
     const tryEngage=()=>{
       if(engaged)return;
-      if((state.targets||[]).some(t=>t.active)){toggleEngage();return;}
+      if((state.targets||[]).some(t=>t.active!==false)){toggleEngage();return;}
       if(++tries<20)setTimeout(tryEngage,500);
     };
     tryEngage();
   }
+  else if(action==='remote-reload'){
+    initAppState().catch(()=>{});
+  }
   else if(action==='import')$('import-data').click();
   else if(action==='export')$('export-data').click();
+});
+window.snipe.onRemoteToast?.(({message,kind})=>{
+  if(message)toast(message,kind==='err'?'err':'ok');
+});
+window.snipe.onRemoteBanner?.((cfg)=>{
+  const el=$('owner-notice-banner');
+  const txt=$('owner-notice-text');
+  const btn=$('owner-notice-action');
+  if(!el||!txt)return;
+  if(cfg?.killSwitch){
+    el.style.display='flex';
+    el.style.borderColor='rgba(239,68,68,0.6)';
+    el.style.background='rgba(220,38,38,0.2)';
+    el.style.color='#fecaca';
+    txt.textContent='🚨 GLOBAL KILL SWITCH ACTIVE — Tracking & checkouts paused by owner.';
+    if(btn)btn.style.display='none';
+    return;
+  }
+  if(cfg?.forceUpdate){
+    el.style.display='flex';
+    el.style.borderColor='rgba(239,68,68,0.6)';
+    el.style.background='rgba(220,38,38,0.2)';
+    el.style.color='#fecaca';
+    txt.textContent=`⬆ UPDATE REQUIRED — Please upgrade to Snipe Desktop v${cfg.minVersion} to continue tracking.`;
+    if(btn&&cfg.downloadUrl){
+      btn.style.display='inline-flex';
+      btn.onclick=()=>window.snipe.openExternal?.(cfg.downloadUrl);
+    }
+    return;
+  }
+  if(cfg?.maintenance){
+    el.style.display='flex';
+    el.style.borderColor='rgba(245,158,11,0.6)';
+    el.style.background='rgba(217,119,6,0.2)';
+    el.style.color='#fde68a';
+    txt.textContent=`🛠 MAINTENANCE MODE — ${cfg.maintenanceMessage||'Temporarily paused by owner.'}`;
+    if(btn)btn.style.display='none';
+    return;
+  }
+  if(cfg?.noticeBanner){
+    el.style.display='flex';
+    el.style.borderColor='rgba(59,130,246,0.5)';
+    el.style.background='rgba(37,99,235,0.16)';
+    el.style.color='#bfdbfe';
+    txt.textContent=`📢 ${cfg.noticeBanner}`;
+    if(btn)btn.style.display='none';
+    return;
+  }
+  el.style.display='none';
 });
 window.snipe.onEvent(appendEvent);
 window.snipe.onLanes(list=>{lanes=Array.isArray(list)?list:[];renderLanes();});

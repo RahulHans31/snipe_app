@@ -1799,6 +1799,7 @@ ipcMain.handle('auth:login', async (_, credentials) => {
     try { res.sync = await cloudSync.syncNow(true); } catch {}
     cloudSync.startPeriodicSync();
     startAccountKeepaliveLoop();
+    startFleetPulseLoop();
   }
   return res;
 });
@@ -1808,13 +1809,15 @@ ipcMain.handle('auth:register', async (_, credentials) => {
     try { res.sync = await cloudSync.syncNow(true); } catch {}
     cloudSync.startPeriodicSync();
     startAccountKeepaliveLoop();
+    startFleetPulseLoop();
   }
   return res;
 });
 ipcMain.handle('auth:logout', async (_, { unlinkDevice } = {}) => {
   if (trackingActive) {
-    trackingActive = false;
+    stopAllTrackingAndLanes('Signed out');
   }
+  stopFleetPulseLoop();
   if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
   cloudSync.stopPeriodicSync();
   cloudSync.resetCursor();
@@ -2299,33 +2302,332 @@ ipcMain.handle('session:open', () => {
   sessionWindow.loadURL('https://www.flipkart.com');
   return true;
 });
-ipcMain.handle('targets:launch', async (_, payload) => {
-  assertLicensed();
-  const { targets, config } = payload;
-  trackingActive = true;
-  trackingRunId += 1;
-  const runId = trackingRunId;
-  emit({ kind: 'ok', text: `API tracking started for ${targets.length} target${targets.length === 1 ? '' : 's'} across parallel lanes` });
-  runTrackingLoop(targets, config, runId).catch((error) => emit({ kind: 'err', text: `API tracking stopped · ${error.message}` }));
-  return true;
-});
-ipcMain.handle('targets:close', () => {
+// ── Owner Fleet Telemetry, Kill Switch & Instant Remote Control ──────────────
+const FLEET_PULSE_INTERVAL_MS = 20_000;
+const APP_BOOT_TIME_MS = Date.now();
+let _fleetPulseTimer = null;
+let _fleetPulseInFlight = false;
+
+function compareSemver(a, b) {
+  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+
+function checkRemoteRestrictions() {
+  const rc = licenseManager.remoteConfig || {};
+  const isOwner = licenseManager.isOwner;
+  if (rc.global_kill_switch) {
+    return { blocked: true, reason: 'Global Kill Switch is active — checkouts halted by owner.', banner: { killSwitch: true } };
+  }
+  if (rc.force_update_windows && !isOwner) {
+    const minVer = String(rc.min_app_version_windows || '').trim();
+    const curVer = app.getVersion();
+    if (minVer && compareSemver(curVer, minVer) < 0) {
+      return {
+        blocked: true,
+        reason: `Update required: Snipe Desktop v${minVer}+ is required (you have v${curVer}).`,
+        banner: { forceUpdate: true, minVersion: minVer, downloadUrl: rc.download_url_windows || 'https://rknl.in/snipe/' },
+      };
+    }
+  }
+  if (rc.maintenance_mode && !isOwner) {
+    return {
+      blocked: true,
+      reason: rc.maintenance_message || 'Snipe is currently in maintenance mode.',
+      banner: { maintenance: true, maintenanceMessage: rc.maintenance_message || '' },
+    };
+  }
+  return {
+    blocked: false,
+    reason: '',
+    banner: rc.notice_banner ? { noticeBanner: String(rc.notice_banner) } : {},
+  };
+}
+
+function pushRemoteBannerToUi() {
+  const check = checkRemoteRestrictions();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('snipe:remote-banner', check.banner || {});
+  }
+  if (check.blocked && trackingActive) {
+    stopAllTrackingAndLanes(check.reason);
+  }
+  return check;
+}
+
+function stopAllTrackingAndLanes(reasonText = 'All target and payment lanes stopped') {
   trackingActive = false;
   trackingRunId += 1;
   for (const ctrl of activeLaneControllers.values()) {
     try { ctrl.abort(); } catch {}
   }
   activeLaneControllers.clear();
-  for (const win of targetWindows.values()) win.close();
-  for (const win of paymentWindows.values()) win.close();
-  for (const win of upiWindows.values()) win.close();
+  for (const win of targetWindows.values()) { try { win.close(); } catch {} }
+  for (const win of paymentWindows.values()) { try { win.close(); } catch {} }
+  for (const win of upiWindows.values()) { try { win.close(); } catch {} }
   targetWindows.clear();
   paymentWindows.clear();
   upiWindows.clear();
   clearProductLocks();
   checkoutInFlight.clear();
   clearLanes();
-  emit({ kind: 'warn', text: 'All target and payment lanes stopped' });
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('snipe:menu', { action: 'remote-stop' });
+  }
+  emit({ kind: 'warn', text: reasonText });
+}
+
+async function executeRemoteCommand(cmdObj) {
+  const id = Number(cmdObj?.id || 0);
+  const cmd = String(cmdObj?.command || '').trim();
+  const payload = (cmdObj?.payload && typeof cmdObj.payload === 'object') ? cmdObj.payload : {};
+  let status = 'ok';
+  let resultText = '';
+
+  try {
+    if (cmd === 'start_tracker') {
+      const check = checkRemoteRestrictions();
+      if (check.blocked) {
+        status = 'error';
+        resultText = check.reason;
+      } else if (trackingActive) {
+        resultText = 'Already tracking';
+      } else if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('snipe:menu', { action: 'remote-start' });
+        emit({ kind: 'ok', text: '[Owner Remote] Tracker started remotely' });
+        resultText = 'Triggered remote tracker start';
+      } else {
+        const st = readState();
+        const activeTargets = (st.targets || []).filter((t) => t.active !== false);
+        if (!activeTargets.length) {
+          status = 'error';
+          resultText = 'No active targets configured';
+        } else {
+          const laneCount = Math.min(licenseManager.maxParallelism, Math.max(1, Number(st.settings?.parallelism) || 1));
+          const mapped = activeTargets.map((t, i) => ({ ...t, lane: (i % laneCount) + 1 }));
+          trackingActive = true;
+          trackingRunId += 1;
+          runTrackingLoop(mapped, st.settings || {}, trackingRunId).catch(() => {});
+          resultText = `Started headless tracking for ${mapped.length} target(s)`;
+        }
+      }
+    } else if (cmd === 'stop_tracker') {
+      stopAllTrackingAndLanes('[Owner Remote] Tracker stopped remotely');
+      resultText = 'Stopped all tracking & checkout lanes';
+    } else if (cmd === 'force_sync') {
+      const syncRes = await cloudSync.syncNow(true);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('snipe:menu', { action: 'remote-reload' });
+      }
+      resultText = syncRes?.ok ? `Synced Rev #${syncRes.latestRev || '?'}` : `Sync: ${syncRes?.error || 'done'}`;
+    } else if (cmd === 'set_burst') {
+      const mins = Number(payload.duration_minutes ?? 10);
+      if (mins <= 0) {
+        engageBurst(0);
+        emit({ kind: 'info', text: '[Owner Remote] Burst mode disabled' });
+        resultText = 'Burst disabled';
+      } else {
+        engageBurst(mins * 60 * 1000, 'manual');
+        emit({ kind: 'ok', text: `[Owner Remote] Burst mode active for ${mins}m` });
+        resultText = `Burst enabled for ${mins}m`;
+      }
+    } else if (cmd === 'warm_accounts') {
+      const wRes = await warmAllAccountsSafe({ silent: false });
+      resultText = wRes?.ok ? `Warmed ${wRes.live || 0}/${wRes.total || 0} live` : (wRes?.error || 'Warm triggered');
+    } else if (cmd === 'show_toast') {
+      const msg = String(payload.message || '').trim();
+      const kind = String(payload.kind || 'info');
+      if (msg) {
+        emit({ kind: kind === 'err' ? 'err' : 'ok', text: `[Owner Notice] ${msg}` });
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('snipe:remote-toast', { message: msg, kind });
+        }
+        resultText = 'Displayed toast';
+      } else {
+        resultText = 'Empty toast ignored';
+      }
+    } else if (cmd === 'add_target') {
+      const st = readState();
+      st.targets = Array.isArray(st.targets) ? st.targets : [];
+      const pid = String(payload.productId || '').trim().toUpperCase();
+      const url = String(payload.url || (pid ? `https://www.flipkart.com/p/itm?pid=${pid}` : '')).trim();
+      if (!url && !pid) {
+        status = 'error';
+        resultText = 'Missing url/productId';
+      } else {
+        const existingIdx = st.targets.findIndex((t) =>
+          (pid && String(t.productId || '').trim().toUpperCase() === pid) ||
+          (url && String(t.url || '').trim() === url)
+        );
+        const newTarget = {
+          id: existingIdx >= 0 ? st.targets[existingIdx].id : `t_rem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: String(payload.name || pid || 'Remote Target').trim(),
+          url,
+          productId: pid || (existingIdx >= 0 ? st.targets[existingIdx].productId : ''),
+          listingId: String(payload.listingId || (existingIdx >= 0 ? st.targets[existingIdx].listingId : '') || ''),
+          maxPrice: Number(payload.maxPrice || 0),
+          quantity: Math.max(1, Number(payload.quantity || 1)),
+          maxQty: Math.max(0, Number(payload.maxQty || 0)),
+          autoCoupon: payload.autoCoupon !== false,
+          active: payload.active !== false,
+          boughtQty: existingIdx >= 0 ? Number(st.targets[existingIdx].boughtQty || 0) : 0,
+        };
+        if (existingIdx >= 0) {
+          st.targets[existingIdx] = { ...st.targets[existingIdx], ...newTarget };
+        } else {
+          st.targets.unshift(newTarget);
+        }
+        writeState(st);
+        cloudSync.recordLocalStateSaved(st);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('snipe:state-synced', st);
+          mainWindow.webContents.send('snipe:remote-toast', { message: `🎯 Owner pushed target: ${newTarget.name}`, kind: 'ok' });
+        }
+        emit({ kind: 'ok', text: `[Owner Remote] ${existingIdx >= 0 ? 'Updated' : 'Added'} target: ${newTarget.name} (max ₹${newTarget.maxPrice || 'any'})` });
+        resultText = `${existingIdx >= 0 ? 'Updated' : 'Added'} ${newTarget.name}`;
+      }
+    } else if (cmd === 'remove_target') {
+      const pid = String(payload.productId || '').trim().toUpperCase();
+      const st = readState();
+      const before = (st.targets || []).length;
+      st.targets = (st.targets || []).filter((t) => String(t.productId || '').trim().toUpperCase() !== pid);
+      writeState(st);
+      cloudSync.recordLocalStateSaved(st);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('snipe:state-synced', st);
+      }
+      resultText = `Removed ${before - st.targets.length} target(s) matching ${pid}`;
+    } else if (cmd === 'update_settings') {
+      const patch = (payload.patch && typeof payload.patch === 'object') ? payload.patch : payload;
+      const st = readState();
+      st.settings = { ...(st.settings || {}), ...patch };
+      writeState(st);
+      cloudSync.recordLocalStateSaved(st);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('snipe:state-synced', st);
+      }
+      emit({ kind: 'ok', text: `[Owner Remote] Settings updated (${Object.keys(patch).join(', ')})` });
+      resultText = `Patched ${Object.keys(patch).join(', ')}`;
+    } else if (cmd === 'force_logout') {
+      await licenseManager.ackCommand(id, 'ok', 'Signing out remotely');
+      stopAllTrackingAndLanes('[Owner Remote] Signed out remotely');
+      stopFleetPulseLoop();
+      if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
+      cloudSync.stopPeriodicSync();
+      cloudSync.resetCursor();
+      await licenseManager.logout(true);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('auth:revoked', { reason: 'Signed out remotely by Owner.' });
+      }
+      return;
+    } else if (cmd === 'kill_app') {
+      await licenseManager.ackCommand(id, 'ok', 'Exiting app remotely');
+      stopAllTrackingAndLanes('[Owner Remote] Shutting down app');
+      stopFleetPulseLoop();
+      flushStateNow();
+      isQuitting = true;
+      setTimeout(() => app.exit(0), 500);
+      return;
+    } else {
+      status = 'skipped';
+      resultText = `Unknown command: ${cmd}`;
+    }
+  } catch (err) {
+    status = 'error';
+    resultText = err?.message || String(err);
+  }
+
+  await licenseManager.ackCommand(id, status, resultText);
+}
+
+async function runFleetPulseOnce() {
+  if (_fleetPulseInFlight || !licenseManager.isLicensed) return;
+  _fleetPulseInFlight = true;
+  try {
+    const st = readState() || {};
+    const targets = Array.isArray(st.targets) ? st.targets : [];
+    const accounts = Array.isArray(st.accounts) ? st.accounts : [];
+    const events = Array.isArray(st.events) ? st.events : [];
+    const orders = Array.isArray(st.orders) ? st.orders : [];
+    const cfg = st.settings || {};
+    const lastEv = events.length ? events[events.length - 1] : null;
+    const lastEventText = lastEv ? (typeof lastEv === 'string' ? lastEv : `[${lastEv.ts || ''}] ${lastEv.text || ''}`) : '';
+
+    const data = await licenseManager.sendPulse({
+      is_tracking: Boolean(trackingActive),
+      active_targets: targets.filter((t) => t.active !== false).length,
+      total_targets: targets.length,
+      total_accounts: accounts.length,
+      live_accounts: accounts.filter((a) => a.health === 'live').length,
+      orders_count: orders.length,
+      burst_active: Boolean(typeof burstUntil === 'number' && burstUntil > Date.now()),
+      pincode: String(cfg.pincode || ''),
+      payment_mode: String(cfg.paymentMode || 'off'),
+      parallelism: Number(cfg.parallelism || 1),
+      poll_interval: Number(cfg.pollInterval || 3),
+      uptime_sec: Math.floor((Date.now() - APP_BOOT_TIME_MS) / 1000),
+      last_event: lastEventText.slice(0, 280),
+      recent_events: events.slice(-12).map((e) => (typeof e === 'string' ? e : { ts: e.ts || '', kind: e.kind || 'info', text: String(e.text || '').slice(0, 220) })),
+      recent_orders: orders.slice(-8).map((o) => ({ orderId: o.orderId || o.id || '', productName: o.productName || o.name || '', price: o.price || '', account: o.account || '', ts: o.ts || '' })),
+    });
+    if (!data) return;
+
+    pushRemoteBannerToUi();
+
+    if (Array.isArray(data.commands) && data.commands.length) {
+      for (const c of data.commands) {
+        await executeRemoteCommand(c);
+      }
+    }
+  } catch (err) {
+    console.warn('[Snipe/fleet-pulse]', err?.message || err);
+  } finally {
+    _fleetPulseInFlight = false;
+  }
+}
+
+function startFleetPulseLoop() {
+  stopFleetPulseLoop();
+  setTimeout(() => { runFleetPulseOnce().catch(() => {}); }, 3500);
+  _fleetPulseTimer = setInterval(() => {
+    runFleetPulseOnce().catch(() => {});
+  }, FLEET_PULSE_INTERVAL_MS);
+  if (_fleetPulseTimer.unref) _fleetPulseTimer.unref();
+}
+
+function stopFleetPulseLoop() {
+  if (_fleetPulseTimer) {
+    clearInterval(_fleetPulseTimer);
+    _fleetPulseTimer = null;
+  }
+}
+
+ipcMain.handle('targets:launch', async (_, payload) => {
+  assertLicensed();
+  const restrict = pushRemoteBannerToUi();
+  if (restrict.blocked) {
+    emit({ kind: 'err', text: restrict.reason });
+    throw new Error(restrict.reason);
+  }
+  const { targets, config } = payload;
+  const maxPar = licenseManager.maxParallelism;
+  const safeConfig = { ...(config || {}) };
+  if (Number(safeConfig.parallelism || 1) > maxPar) {
+    safeConfig.parallelism = maxPar;
+  }
+  trackingActive = true;
+  trackingRunId += 1;
+  const runId = trackingRunId;
+  emit({ kind: 'ok', text: `API tracking started for ${targets.length} target${targets.length === 1 ? '' : 's'} across parallel lanes` });
+  runTrackingLoop(targets, safeConfig, runId).catch((error) => emit({ kind: 'err', text: `API tracking stopped · ${error.message}` }));
+  return true;
+});
+ipcMain.handle('targets:close', () => {
+  stopAllTrackingAndLanes('All target and payment lanes stopped');
   return true;
 });
 ipcMain.handle('address:push-all', async (_, addressData) => {
@@ -2619,15 +2921,19 @@ app.whenReady().then(async () => {
 
   try {
     const initRes = await licenseManager.init((reason) => {
+      stopAllTrackingAndLanes(reason || 'Session revoked');
+      stopFleetPulseLoop();
       if (_keepaliveTimer) { clearInterval(_keepaliveTimer); _keepaliveTimer = null; }
-  cloudSync.stopPeriodicSync();
+      cloudSync.stopPeriodicSync();
       mainWindow?.webContents.send('auth:revoked', { reason });
     });
     if (initRes?.ok) {
       cloudSync.startPeriodicSync();
       startAccountKeepaliveLoop();
+      startFleetPulseLoop();
       setTimeout(async () => {
         try { await cloudSync.syncNow(false); } catch {}
+        pushRemoteBannerToUi();
         if (AUTO_ENGAGE_FLAG && !autoEngageTriggered && !trackingActive && mainWindow && !mainWindow.isDestroyed()) {
           autoEngageTriggered = true;
           emit({ kind: 'info', text: 'Auto-engage (--auto-engage) triggering tracker start…' });
@@ -2648,6 +2954,7 @@ app.whenReady().then(async () => {
 });
 app.on('before-quit', () => {
   isQuitting = true;
+  stopFleetPulseLoop();
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   flushStateNow();
 });

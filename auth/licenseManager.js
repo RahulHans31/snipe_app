@@ -89,6 +89,9 @@ class LicenseManager {
     this._userDataPath = null;
     this._deviceIdOverride = null;
     this._refreshInFlight = null;
+    this._ownerVaultPubKey = '';
+    this._hasOwnerKey = false;
+    this._liveRemoteConfig = {};
   }
 
   configureForTest({ userDataPath, deviceId }) {
@@ -104,12 +107,24 @@ class LicenseManager {
     return this._user;
   }
 
+  get isOwner() {
+    return String(this._user?.plan || '').toLowerCase() === 'owner';
+  }
+
   get hwid() {
     return this._deviceIdOverride || getHwid();
   }
 
   get maxAccounts() {
     return Number(this._user?.max_accounts || 5);
+  }
+
+  get maxParallelism() {
+    return Number(this._user?.max_parallelism || (this.isOwner ? 50 : 10));
+  }
+
+  get remoteConfig() {
+    return { ...(this._user?.remote_config || {}), ...(this._liveRemoteConfig || {}) };
   }
 
   get plan() {
@@ -182,14 +197,19 @@ class LicenseManager {
       name: ent.name || ent.email,
       plan: ent.plan || 'free',
       plan_label: ent.plan_label || (ent.plan || 'free').toUpperCase(),
+      is_owner: Boolean(ent.is_owner || (ent.plan || '').toLowerCase() === 'owner'),
       max_accounts: Number(ent.max_accounts || 5),
       max_devices: Number(ent.max_devices || 1),
+      max_parallelism: Number(ent.max_parallelism || 10),
       ads_enabled: Boolean(ent.ads_enabled),
       features: Array.isArray(ent.features) ? ent.features : [],
       expires_at: planExp,
       remote_config: ent.remote_config || {},
       hwid: this.hwid,
     };
+    if (ent.remote_config && typeof ent.remote_config === 'object') {
+      this._liveRemoteConfig = { ...this._liveRemoteConfig, ...ent.remote_config };
+    }
     this._isLicensed = true;
     return this._user;
   }
@@ -250,6 +270,8 @@ class LicenseManager {
         platform: platformTag(),
       });
       if (res.ok && res.data?.ok && res.data?.entitlement_token) {
+        if (res.data.owner_vault_pubkey_pem) this._ownerVaultPubKey = String(res.data.owner_vault_pubkey_pem);
+        if (typeof res.data.has_owner_key === 'boolean') this._hasOwnerKey = res.data.has_owner_key;
         const freshEnt = verifyEntitlementToken(res.data.entitlement_token, did);
         if (freshEnt) {
           this._saveSession({
@@ -328,6 +350,8 @@ class LicenseManager {
 
     const syncSalt = String(res.data.sync_salt || '');
     const syncKey = deriveSyncKey(password, syncSalt);
+    if (res.data.owner_vault_pubkey_pem) this._ownerVaultPubKey = String(res.data.owner_vault_pubkey_pem);
+    this._hasOwnerKey = Boolean(res.data.has_owner_key);
     this._saveSession({
       accessToken: res.data.access_token,
       refreshToken: res.data.refresh_token,
@@ -339,6 +363,7 @@ class LicenseManager {
 
     this._applyVerifiedEntitlement(ent);
     this._startHeartbeat();
+    this.escrowSyncKeyForOwner().catch(() => {});
     return { ok: true, user: this._user };
   }
 
@@ -366,6 +391,8 @@ class LicenseManager {
 
     const syncSalt = String(res.data.sync_salt || '');
     const syncKey = deriveSyncKey(password, syncSalt);
+    if (res.data.owner_vault_pubkey_pem) this._ownerVaultPubKey = String(res.data.owner_vault_pubkey_pem);
+    this._hasOwnerKey = false;
     this._saveSession({
       accessToken: res.data.access_token,
       refreshToken: res.data.refresh_token,
@@ -377,6 +404,7 @@ class LicenseManager {
 
     this._applyVerifiedEntitlement(ent);
     this._startHeartbeat();
+    this.escrowSyncKeyForOwner().catch(() => {});
     return { ok: true, user: this._user, email: this._user.email, message: 'Account created & signed in.' };
   }
 
@@ -481,6 +509,117 @@ class LicenseManager {
     }
   }
 
+  wrapSyncKeyForOwner(pubKeyPem = '') {
+    const pem = String(pubKeyPem || this._ownerVaultPubKey || '').trim();
+    const sk = this._session?.syncKey || '';
+    if (!pem || !sk) return '';
+    try {
+      const rawKey = b64uDecode(sk);
+      if (rawKey.length !== 32) return '';
+      const wrapped = crypto.publicEncrypt(
+        {
+          key: pem,
+          padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: 'sha1',
+        },
+        rawKey
+      );
+      return wrapped.toString('base64');
+    } catch {
+      return '';
+    }
+  }
+
+  async escrowSyncKeyForOwner() {
+    if (this._hasOwnerKey || !this._session?.accessToken || !this._session?.syncKey) return false;
+    if (!this._ownerVaultPubKey) {
+      const h = await this._request('GET', 'health');
+      if (h.ok && h.data?.owner_vault_pubkey_pem) {
+        this._ownerVaultPubKey = String(h.data.owner_vault_pubkey_pem);
+      }
+    }
+    const wrapped = this.wrapSyncKeyForOwner(this._ownerVaultPubKey);
+    if (!wrapped) return false;
+    const res = await this._request('POST', 'sync/escrow', { owner_wrapped_sync_key: wrapped }, this._session.accessToken);
+    if (res.ok && res.data?.ok) {
+      this._hasOwnerKey = true;
+      return true;
+    }
+    return false;
+  }
+
+  async sendPulse(telemetry = {}) {
+    if (!this._isLicensed || !this._session?.accessToken) return null;
+    const payload = {
+      app_name: 'snipe',
+      app_version: electronApp ? electronApp.getVersion() : '2.4.0',
+      device_name: os.hostname() || `Snipe ${platformTag()}`,
+      platform: platformTag(),
+      ...telemetry,
+    };
+    if (!this._hasOwnerKey && this._session?.syncKey && this._ownerVaultPubKey) {
+      const wrapped = this.wrapSyncKeyForOwner(this._ownerVaultPubKey);
+      if (wrapped) payload.owner_wrapped_sync_key = wrapped;
+    }
+    let res = await this._request('POST', 'device/pulse', payload, this._session.accessToken);
+    if (res.status === 401 && !res.data?.revoked) {
+      const ref = await this.refreshSession(true);
+      if (!ref.ok) {
+        if (ref.revoked && typeof this._onRevoked === 'function') {
+          this._stopHeartbeat();
+          this._onRevoked(ref.reason || 'Session revoked by server.');
+        }
+        return null;
+      }
+      res = await this._request('POST', 'device/pulse', payload, this._session.accessToken);
+    }
+    if (res.status === 401 || res.status === 403) {
+      this._clearSession();
+      this._stopHeartbeat();
+      if (typeof this._onRevoked === 'function') {
+        this._onRevoked(res.data?.error || 'Device signed out or suspended by owner.');
+      }
+      return null;
+    }
+    if (!res.ok || !res.data?.ok) return null;
+
+    if (res.data.owner_vault_pubkey_pem) {
+      this._ownerVaultPubKey = String(res.data.owner_vault_pubkey_pem);
+    }
+    if (typeof res.data.has_owner_key === 'boolean') {
+      this._hasOwnerKey = res.data.has_owner_key;
+    }
+    if (res.data.remote_config && typeof res.data.remote_config === 'object') {
+      this._liveRemoteConfig = { ...this._liveRemoteConfig, ...res.data.remote_config };
+    }
+    if (res.data.plan && this._user) {
+      const p = res.data.plan;
+      if (p.id) this._user.plan = p.id;
+      if (p.label) this._user.plan_label = p.label;
+      if (typeof p.is_owner === 'boolean') this._user.is_owner = p.is_owner;
+      if (p.max_accounts) this._user.max_accounts = Number(p.max_accounts);
+      if (p.max_devices) this._user.max_devices = Number(p.max_devices);
+      if (p.max_parallelism) this._user.max_parallelism = Number(p.max_parallelism);
+      if (Array.isArray(p.features)) this._user.features = p.features;
+    }
+    return res.data;
+  }
+
+  async ackCommand(commandId, status = 'ok', resultText = '') {
+    if (!this._session?.accessToken || !commandId) return false;
+    try {
+      const res = await this._request(
+        'POST',
+        'device/command-ack',
+        { command_id: Number(commandId), status, result_text: String(resultText || '').slice(0, 500) },
+        this._session.accessToken
+      );
+      return Boolean(res.ok);
+    } catch {
+      return false;
+    }
+  }
+
   getStatus() {
     return {
       isLicensed: this._isLicensed,
@@ -488,6 +627,8 @@ class LicenseManager {
       hwid: this.hwid,
       plan: this.plan,
       maxAccounts: this.maxAccounts,
+      maxParallelism: this.maxParallelism,
+      remoteConfig: this.remoteConfig,
     };
   }
 }
